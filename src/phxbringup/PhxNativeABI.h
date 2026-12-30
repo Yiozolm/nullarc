@@ -134,19 +134,33 @@ enum {
 #define PHX_PPSMC_TestMessage          0x01u
 #define PHX_PPSMC_GetPmfwVersion       0x02u
 #define PHX_PPSMC_GetDriverIfVersion   0x03u
+#define PHX_PPSMC_PowerDownVcn         0x06u
+#define PHX_PPSMC_PowerUpVcn           0x07u
+#define PHX_PPSMC_SetSoftMinGfxclk     0x09u
 #define PHX_PPSMC_GetEnabledSmuFeatures 0x12u
-#define PHX_PPSMC_AllowGfxOff          0x19u
-#define PHX_PPSMC_DisallowGfxOff       0x1Au
+#define PHX_PPSMC_SetHardMinSocclkByFreq 0x13u
+#define PHX_PPSMC_SetSoftMinFclk       0x14u
+#define PHX_PPSMC_SetSoftMinVcn        0x15u
 #define PHX_PPSMC_EnableGfxImu         0x16u  /* smu_v13_0_4_ppsmc.h: power up GFX via the IMU (APU GFX bring-up) */
 /* clocks (smu_v13_0_4_ppsmc.h; frequencies in MHz, as Linux's set_soft_freq_limited_range sends them) */
-#define PHX_PPSMC_SetHardMinSocclkByFreq 0x13u
 #define PHX_PPSMC_GetGfxclkFrequency   0x17u
 #define PHX_PPSMC_GetFclkFrequency     0x18u
+#define PHX_PPSMC_AllowGfxOff          0x19u
+#define PHX_PPSMC_DisallowGfxOff       0x1Au
 #define PHX_PPSMC_SetSoftMaxGfxClk     0x1Bu
 #define PHX_PPSMC_SetHardMinGfxClk     0x1Cu
 #define PHX_PPSMC_SetSoftMaxSocclkByFreq 0x1Du
 #define PHX_PPSMC_SetSoftMaxFclkByFreq 0x1Eu
+#define PHX_PPSMC_SetSoftMaxVcn        0x1Fu
+#define PHX_PPSMC_SetPowerLimitPercentage 0x20u
+#define PHX_PPSMC_PowerDownJpeg        0x21u
+#define PHX_PPSMC_PowerUpJpeg          0x22u
 #define PHX_PPSMC_SetHardMinFclkByFreq 0x23u
+#define PHX_PPSMC_SetSoftMinSocclkByFreq 0x24u
+#define PHX_PPSMC_AllowZstates         0x25u
+#define PHX_PPSMC_PowerDownIspByTile   0x29u
+#define PHX_PPSMC_PowerDownUmsch       0x2Du
+#define PHX_PPSMC_IspStutterOff_MmhubPgEn 0x30u
 
 /* n48n_info.flags */
 #define PHXN_INFO_HUNG         (1u << 0)

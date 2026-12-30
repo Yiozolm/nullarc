@@ -28,7 +28,7 @@
 #include "PhxPendingFences.h"
 #include "PhxRange.h"
 
-#define PHX_KEXT_BUILD 35u
+#define PHX_KEXT_BUILD 38u
 
 // debug.phxbos_flush: how a client's BOs are made coherent around each submission and each completed wait.
 // 2 = clflush every line (the bring-up way), 1 = clflushopt (the same lines, pipelined), 0 = none (the GPU maps system
@@ -46,12 +46,58 @@ SYSCTL_QUAD(_debug, OID_AUTO, phxbos_flush_bytes, CTLFLAG_RD | CTLFLAG_LOCKED, (
 // until its watchdog took the session down; a spinning wave killed this way by hand freed the queue in place.
 static int gHangMs = 3000;
 static volatile SInt32 gHangKills;
+static volatile SInt64 gHangTicks;
 SYSCTL_INT(_debug, OID_AUTO, phx_hang_ms, CTLFLAG_RW | CTLFLAG_LOCKED, &gHangMs, 0,
            "ms without progress before a hung submission's waves are killed (0 off)");
 SYSCTL_INT(_debug, OID_AUTO, phx_hang_kills, CTLFLAG_RD | CTLFLAG_LOCKED, (int *)&gHangKills, 0,
            "hung submissions whose waves were killed");
+SYSCTL_QUAD(_debug, OID_AUTO, phx_hang_ticks, CTLFLAG_RD | CTLFLAG_LOCKED, (SInt64 *)&gHangTicks,
+            "on-demand hang-watchdog ticks fired (0/s when queues and retiring clients are idle)");
 // GC 11.0.1 registers (segment 0 base 0x1260, segment 1 base 0xa000)
 static constexpr uint32_t kRegSqCmd = 0x1260 + 0x111b, kRegRlcSafeMode = 0xa000 + 0x0980;
+static constexpr uint32_t kRegRlcPgCntl = 0xa000 + 0x4c43;
+static constexpr uint32_t kRegRlcCgttMgcgOverride = 0xa000 + 0x4c48;
+static constexpr uint32_t kRegRlcCgcgCglsCtrl = 0xa000 + 0x4c49;
+static constexpr uint32_t kRegRlcCgcgCglsCtrl3d = 0xa000 + 0x4cc5;
+static constexpr uint32_t kRegRlcPgDelay3 = 0xa000 + 0x4c78;
+static constexpr uint32_t kRegCpRbWptrPollCntl = 0x1260 + 0x0f62;
+static constexpr uint32_t kRegCpIntCntl = 0x1260 + 0x1de9;
+static constexpr uint32_t kRegCpDeviceId = 0x1260 + 0x1deb;
+static constexpr uint32_t kRegCpMecDoorbellRangeLower = 0x1260 + 0x1dfc;
+static constexpr uint32_t kRegCpMecDoorbellRangeUpper = 0x1260 + 0x1dfd;
+static constexpr uint32_t kRegCpIntCntlRing0 = 0x1260 + 0x1e0a;
+static constexpr uint32_t kRegSdma0RlcCgcgCtrl = 0x1260 + 0x005c;
+// MMHUB 3.0.1 (segment 1 base 0x1a000): MC MGCG (bit 18) + MC LS (bit 19)
+static constexpr uint32_t kRegMmAtcL2MiscCg = 0x1a000 + 0x06cd;
+
+class PhxBringup;
+static PhxBringup *gPhxBringup = nullptr;
+static int gGfxOffEnable = 0;
+static int gGfxOffDelayMs = 150;
+static int gGfxOffActive = 0;
+static SInt64 gGfxOffEntries = 0;
+static SInt64 gGfxOffExits = 0;
+static int gCgPgState = 0;
+static int gWaitSpinUs = 50;
+
+static int phx_gfxoff_sysctl SYSCTL_HANDLER_ARGS;
+static int phx_cgpg_sysctl SYSCTL_HANDLER_ARGS;
+SYSCTL_PROC(_debug, OID_AUTO, phx_gfxoff, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN,
+            NULL, 0, phx_gfxoff_sysctl, "I",
+            "1 = enable kernel-managed GC 11.0.1 GFXOFF when GPU queues are idle, 0 = force awake");
+SYSCTL_INT(_debug, OID_AUTO, phx_gfxoff_delay_ms, CTLFLAG_RW | CTLFLAG_LOCKED, &gGfxOffDelayMs, 0,
+           "idle debounce in ms before sending AllowGfxOff (20..5000)");
+SYSCTL_INT(_debug, OID_AUTO, phx_gfxoff_active, CTLFLAG_RD | CTLFLAG_LOCKED, &gGfxOffActive, 0,
+           "1 while AllowGfxOff is currently asserted to SMU");
+SYSCTL_QUAD(_debug, OID_AUTO, phx_gfxoff_entries, CTLFLAG_RD | CTLFLAG_LOCKED, &gGfxOffEntries,
+            "count of AllowGfxOff transitions sent to SMU");
+SYSCTL_QUAD(_debug, OID_AUTO, phx_gfxoff_exits, CTLFLAG_RD | CTLFLAG_LOCKED, &gGfxOffExits,
+            "count of DisallowGfxOff transitions sent to SMU");
+SYSCTL_PROC(_debug, OID_AUTO, phx_cgpg, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN,
+            NULL, 0, phx_cgpg_sysctl, "I",
+            "1 = apply Linux GC 11.0.1 CGCG+CGLS+3D+MGCG+FGCG+RLC_PG_CNTL, 0 = restore defaults");
+SYSCTL_INT(_debug, OID_AUTO, phx_wait_spin_us, CTLFLAG_RW | CTLFLAG_LOCKED, &gWaitSpinUs, 0,
+           "short busy-poll threshold (us) in doWaitSeq before sleeping (0..1000)");
 static volatile UInt32 gSysctlUp;
 
 // psp_gfx_rb_frame (64 B) — the ring entry the PSP reads. Only 5 fields are set; the rest stay zero
@@ -129,8 +175,18 @@ public:
     uint64_t gpuRetired() const;
     const phx_topology *capturedTopology() const { return topology; }
     IOReturn setPowerState(unsigned long ordinal, IOService *whichDevice) override;
+    IOReturn setGfxOffEnabled(bool enable);
+    IOReturn setCgPgEnabled(bool enable);
+    void waitSleepUs(uint32_t us);
 
 private:
+    static bool isGcRegRange(uint32_t first, uint32_t count);
+    void gfxOffDisallow();
+    void gfxOffAllow();
+    static void gfxOffIdleTick(thread_call_param_t self, thread_call_param_t);
+    void gfxOffIdleWork();
+    void rlcEnterSafeMode() const;
+    void rlcExitSafeMode() const;
     uint32_t rreg(uint32_t reg) const;
     void wreg(uint32_t reg, uint32_t value) const;
     uint32_t smuPoll() const;
@@ -216,11 +272,24 @@ private:
     void ringPut(GpuQueue &q, uint32_t idx, uint32_t value);
     thread_call_t hangCall{nullptr};
     volatile bool hangStop{false};
+    bool hangArmed{false};
+    bool hasPendingHangWorkLocked() const;
+    void armHangLocked();
     static void hangTick(thread_call_param_t self, thread_call_param_t);
     void hangCheck();
     void reapClients();
     IOAccelPhxNativeClient *retiringClients{nullptr};
     void killWaves(uint32_t vmid, bool all);
+    // Kernel-managed GFXOFF & GC 11.0.1 CGCG/CGLS/PG state (lock order: client->lock -> gpuLock -> gfxOffLock -> smuLock)
+    IOLock *gfxOffLock{nullptr};
+    IOLock *waitLock{nullptr};
+    thread_call_t gfxOffCall{nullptr};
+    int32_t gfxOffRef{0};
+    bool gfxOffAllowed{false};
+    bool cgPgSaved{false};
+    uint32_t origCgtt{0}, origCgcg{0}, origCgcg3d{0}, origPgCntl{0}, origPgDelay3{0};
+    uint32_t origWptrPoll{0}, origCpInt{0}, origCpIntRing0{0}, origSdma0Cg{0};
+    uint32_t origMecDbLow{0}, origMecDbHigh{0}, origCpDevId{0}, origMmAtcCg{0};
     bool debug{false};
     bool smuUsed{false};
     volatile SInt32 sessionOpen{0};
@@ -365,6 +434,8 @@ bool PhxBringup::start(IOService *provider) {
     doorbellMap = pci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress2);
     smuLock = IOLockAlloc();
     gpuLock = IOLockAlloc();
+    gfxOffLock = IOLockAlloc();
+    waitLock = IOLockAlloc();
     uint32_t dbg = 0;
     debug = PE_parse_boot_argn("phxdebug", &dbg, sizeof(dbg)) && dbg == 1;
     if (mmio) {
@@ -394,12 +465,10 @@ bool PhxBringup::start(IOService *provider) {
     }
     IOLog("PhxBringup: service up (mmio %s, bar0 %s %llu MiB, debug %d)\n", mmio ? "mapped" : "unmapped",
           fbAper ? "mapped" : "unmapped", (unsigned long long)(fbAperLen >> 20), debug);
+    gPhxBringup = this;
+    gfxOffCall = thread_call_allocate(gfxOffIdleTick, this);
     hangCall = thread_call_allocate(hangTick, this);
-    if (hangCall) {
-        uint64_t d;
-        clock_interval_to_deadline(500, kMillisecondScale, &d);
-        thread_call_enter_delayed(hangCall, d);
-    }
+    // hangCall is armed on-demand from gpuSubmit() / deferClient() (0 idle wakeups).
     registerService();
     return true;
 }
@@ -436,10 +505,18 @@ void PhxBringup::stop(IOService *provider) {
         return;
     }
     __atomic_store_n(&stopped, true, __ATOMIC_RELEASE);
+    if (gPhxBringup == this)
+        gPhxBringup = nullptr;
+    gGfxOffEnable = 0;
     // Existing entry points have left before the writer lock is granted.
     const bool quarantine = gq[0].ready || gq[1].ready || sysBuf;
     if (quarantine)
         retain(); // DMA cannot be proven stopped: keep service, maps, locks and page tables alive until reboot.
+    if (gfxOffCall) {
+        thread_call_cancel_wait(gfxOffCall);
+        thread_call_free(gfxOffCall);
+        gfxOffCall = nullptr;
+    }
     if (hangCall) {
         hangStop = true;   // a tick running now does not arm the next one
         thread_call_cancel_wait(hangCall);
@@ -451,6 +528,14 @@ void PhxBringup::stop(IOService *provider) {
         sysctl_unregister_oid(&sysctl__debug_phxbos_flush_bytes);
         sysctl_unregister_oid(&sysctl__debug_phx_hang_ms);
         sysctl_unregister_oid(&sysctl__debug_phx_hang_kills);
+        sysctl_unregister_oid(&sysctl__debug_phx_hang_ticks);
+        sysctl_unregister_oid(&sysctl__debug_phx_gfxoff);
+        sysctl_unregister_oid(&sysctl__debug_phx_gfxoff_delay_ms);
+        sysctl_unregister_oid(&sysctl__debug_phx_gfxoff_active);
+        sysctl_unregister_oid(&sysctl__debug_phx_gfxoff_entries);
+        sysctl_unregister_oid(&sysctl__debug_phx_gfxoff_exits);
+        sysctl_unregister_oid(&sysctl__debug_phx_cgpg);
+        sysctl_unregister_oid(&sysctl__debug_phx_wait_spin_us);
         gSysctlUp = 0;
     }
     if (quarantine) {
@@ -498,6 +583,14 @@ void PhxBringup::stop(IOService *provider) {
         IOLockFree(smuLock);
         smuLock = nullptr;
     }
+    if (gfxOffLock) {
+        IOLockFree(gfxOffLock);
+        gfxOffLock = nullptr;
+    }
+    if (waitLock) {
+        IOLockFree(waitLock);
+        waitLock = nullptr;
+    }
     IORWLockUnlock(lifecycleLock);
     PMstop();
     IOService::stop(provider);
@@ -506,12 +599,287 @@ void PhxBringup::stop(IOService *provider) {
 IOReturn PhxBringup::setPowerState(unsigned long ordinal, IOService *whichDevice) {
     if (ordinal == 0) {
         IOLog("PhxBringup: powerStateWillChange to sleep (state 0)\n");
-        isSleeping = true;
+        if (!isSleeping) {
+            if (gpuLock) {
+                IOLockLock(gpuLock);
+                isSleeping = true;
+                if (hangCall && hangArmed) {
+                    thread_call_cancel(hangCall);
+                    hangArmed = false;
+                }
+                IOLockUnlock(gpuLock);
+            } else {
+                isSleeping = true;
+            }
+            gfxOffDisallow();
+        }
     } else {
         IOLog("PhxBringup: powerStateDidChange from sleep (state 1)\n");
-        isSleeping = false;
+        if (isSleeping) {
+            if (gpuLock) {
+                IOLockLock(gpuLock);
+                isSleeping = false;
+                if (hasPendingHangWorkLocked())
+                    armHangLocked();
+                IOLockUnlock(gpuLock);
+            } else {
+                isSleeping = false;
+            }
+            gfxOffAllow();
+        }
     }
     return IOPMAckImplied;
+}
+
+// GC 11.0.1 / MMHUB MMIO ranges that require GFX awake (excludes NBIO < 0x1260, DCN 0x34C0..0x6FFF, MP0/MP1/SMUIO 0x16000..0x16FFF)
+bool PhxBringup::isGcRegRange(uint32_t first, uint32_t count) {
+    if (!count)
+        return false;
+    const uint64_t end = static_cast<uint64_t>(first) + count;
+    const bool gcLow = first < 0x34C0u && end > 0x1260u;
+    const bool gcHigh = first < 0x16000u && end > 0x7000u;
+    const bool mmhub = first < 0x1C000u && end > 0x1A000u;
+    return gcLow || gcHigh || mmhub;
+}
+
+void PhxBringup::rlcEnterSafeMode() const {
+    wreg(kRegRlcSafeMode, 0x3u);
+    for (int i = 0; i < 1000 && (rreg(kRegRlcSafeMode) & 1u); i++)
+        IODelay(1);
+}
+
+void PhxBringup::rlcExitSafeMode() const {
+    wreg(kRegRlcSafeMode, 0x1u);
+}
+
+void PhxBringup::gfxOffDisallow() {
+    if (!gfxOffLock)
+        return;
+    IOLockLock(gfxOffLock);
+    gfxOffRef++;
+    if (gfxOffAllowed) {
+        if (gfxOffCall)
+            thread_call_cancel(gfxOffCall);
+        uint32_t resp = 0, after = 0;
+        if (smuMessage(PHX_PPSMC_DisallowGfxOff, 0, &resp, &after) == kIOReturnSuccess && resp == 1u) {
+            gfxOffAllowed = false;
+            gGfxOffActive = 0;
+            OSAddAtomic64(1, &gGfxOffExits);
+        } else {
+            gfxOffAllowed = false;
+            gGfxOffActive = 0;
+            IOLog("PhxBringup: DisallowGfxOff SMU resp=0x%x\n", resp);
+        }
+    }
+    IOLockUnlock(gfxOffLock);
+}
+
+void PhxBringup::gfxOffAllow() {
+    if (!gfxOffLock)
+        return;
+    IOLockLock(gfxOffLock);
+    if (gfxOffRef > 0)
+        gfxOffRef--;
+    if (gfxOffRef == 0 && gGfxOffEnable && !gfxOffAllowed && !isSleeping && !isStopped() && gpuReady() && gfxOffCall) {
+        int delayMs = gGfxOffDelayMs;
+        if (delayMs < 20)
+            delayMs = 20;
+        else if (delayMs > 5000)
+            delayMs = 5000;
+        uint64_t d = 0;
+        clock_interval_to_deadline(static_cast<uint32_t>(delayMs), kMillisecondScale, &d);
+        thread_call_enter_delayed(gfxOffCall, d);
+    }
+    IOLockUnlock(gfxOffLock);
+}
+
+void PhxBringup::gfxOffIdleTick(thread_call_param_t self, thread_call_param_t) {
+    PhxBringup *me = static_cast<PhxBringup *>(self);
+    if (me)
+        me->gfxOffIdleWork();
+}
+
+void PhxBringup::gfxOffIdleWork() {
+    if (!beginAccess())
+        return;
+    if (!gpuLock || !gfxOffLock || !gGfxOffEnable || isSleeping || !gpuReady()) {
+        endAccess();
+        return;
+    }
+    // Lock hierarchy: gpuLock -> gfxOffLock -> smuLock (strict leaf)
+    IOLockLock(gpuLock);
+    const bool queuesIdle = (gpuRetiredLocked() >= gSeq);
+    if (!queuesIdle) {
+        IOLockUnlock(gpuLock);
+        int delayMs = gGfxOffDelayMs;
+        if (delayMs < 20)
+            delayMs = 20;
+        else if (delayMs > 5000)
+            delayMs = 5000;
+        if (gGfxOffEnable && !isSleeping && !isStopped() && gfxOffCall) {
+            uint64_t d = 0;
+            clock_interval_to_deadline(static_cast<uint32_t>(delayMs), kMillisecondScale, &d);
+            thread_call_enter_delayed(gfxOffCall, d);
+        }
+        endAccess();
+        return;
+    }
+    IOLockLock(gfxOffLock);
+    if (gfxOffRef == 0 && !gfxOffAllowed && gGfxOffEnable && !isSleeping && !isStopped()) {
+        uint32_t resp = 0, after = 0;
+        if (smuMessage(PHX_PPSMC_AllowGfxOff, 0, &resp, &after) == kIOReturnSuccess && resp == 1u) {
+            gfxOffAllowed = true;
+            gGfxOffActive = 1;
+            OSAddAtomic64(1, &gGfxOffEntries);
+        } else {
+            IOLog("PhxBringup: AllowGfxOff SMU resp=0x%x\n", resp);
+        }
+    }
+    IOLockUnlock(gfxOffLock);
+    IOLockUnlock(gpuLock);
+    endAccess();
+}
+
+IOReturn PhxBringup::setCgPgEnabled(bool enable) {
+    if (!mmio || !gpuReady())
+        return kIOReturnNotReady;
+    gfxOffDisallow();
+    IOLockLock(gpuLock);
+    rlcEnterSafeMode();
+    if (enable) {
+        if (!cgPgSaved) {
+            origCgtt = rreg(kRegRlcCgttMgcgOverride);
+            origCgcg = rreg(kRegRlcCgcgCglsCtrl);
+            origCgcg3d = rreg(kRegRlcCgcgCglsCtrl3d);
+            origPgCntl = rreg(kRegRlcPgCntl);
+            origPgDelay3 = rreg(kRegRlcPgDelay3);
+            origWptrPoll = rreg(kRegCpRbWptrPollCntl);
+            origCpInt = rreg(kRegCpIntCntl);
+            origCpIntRing0 = rreg(kRegCpIntCntlRing0);
+            origSdma0Cg = rreg(kRegSdma0RlcCgcgCtrl);
+            origMecDbLow = rreg(kRegCpMecDoorbellRangeLower);
+            origMecDbHigh = rreg(kRegCpMecDoorbellRangeUpper);
+            origCpDevId = rreg(kRegCpDeviceId);
+            origMmAtcCg = rreg(kRegMmAtcL2MiscCg);
+            cgPgSaved = true;
+        }
+        // Linux gfx_v11_0.c IP_VERSION(11,0,1): CGCG + CGLS + 3D CGCG/CGLS + MGCG + FGCG + Repeater + PerfClk + CGPG
+        // plus disjoint MEC doorbell range [0..0x450], CP_DEVICE_ID=1, and MMHUB 3.0.1 MC MGCG + LS
+        uint32_t cgtt = rreg(kRegRlcCgttMgcgOverride);
+        cgtt &= ~0x000007BEu;
+        wreg(kRegRlcCgttMgcgOverride, cgtt);
+
+        uint32_t cgcg = rreg(kRegRlcCgcgCglsCtrl);
+        cgcg &= ~0x07FFFFFCu;
+        cgcg |= (0x36u << 8) | (0x0Fu << 2) | 0x3u;
+        wreg(kRegRlcCgcgCglsCtrl, cgcg);
+
+        uint32_t cgcg3d = rreg(kRegRlcCgcgCglsCtrl3d);
+        cgcg3d &= ~0x07FFFFFCu;
+        cgcg3d |= (0x36u << 8) | (0x0Fu << 2) | 0x3u;
+        wreg(kRegRlcCgcgCglsCtrl3d, cgcg3d);
+
+        wreg(kRegCpRbWptrPollCntl, 0x00900100u);
+        wreg(kRegCpIntCntl, rreg(kRegCpIntCntl) | 0x003C0000u);
+        wreg(kRegCpIntCntlRing0, rreg(kRegCpIntCntlRing0) | 0x003C0000u);
+        wreg(kRegCpMecDoorbellRangeLower, 0x00000000u);
+        wreg(kRegCpMecDoorbellRangeUpper, 0x00000450u);
+        wreg(kRegCpDeviceId, 1u);
+        wreg(kRegSdma0RlcCgcgCtrl, rreg(kRegSdma0RlcCgcgCtrl) | 0x2u);
+        wreg(kRegMmAtcL2MiscCg, rreg(kRegMmAtcL2MiscCg) | 0x000C0000u);
+
+        uint32_t pg = rreg(kRegRlcPgCntl);
+        pg &= ~(1u << 23);
+        pg |= 0x1u;
+        wreg(kRegRlcPgCntl, pg);
+        wreg(kRegRlcPgDelay3, 0x00001388u);
+        gCgPgState = 1;
+        IOLog("PhxBringup: GC 11.0.1 CGCG+CGLS+3D+MGCG+FGCG+CGPG+MMHUB enabled (cgtt=0x%08x cgcg=0x%08x pg=0x%08x mmhub=0x%08x)\n",
+              rreg(kRegRlcCgttMgcgOverride), rreg(kRegRlcCgcgCglsCtrl), rreg(kRegRlcPgCntl), rreg(kRegMmAtcL2MiscCg));
+    } else if (cgPgSaved) {
+        wreg(kRegRlcPgCntl, origPgCntl);
+        wreg(kRegRlcPgDelay3, origPgDelay3);
+        wreg(kRegRlcCgcgCglsCtrl, origCgcg);
+        wreg(kRegRlcCgcgCglsCtrl3d, origCgcg3d);
+        wreg(kRegCpRbWptrPollCntl, origWptrPoll);
+        wreg(kRegCpIntCntl, origCpInt);
+        wreg(kRegCpIntCntlRing0, origCpIntRing0);
+        wreg(kRegCpMecDoorbellRangeLower, origMecDbLow);
+        wreg(kRegCpMecDoorbellRangeUpper, origMecDbHigh);
+        wreg(kRegCpDeviceId, origCpDevId);
+        wreg(kRegSdma0RlcCgcgCtrl, origSdma0Cg);
+        wreg(kRegMmAtcL2MiscCg, origMmAtcCg);
+        wreg(kRegRlcCgttMgcgOverride, origCgtt);
+        gCgPgState = 0;
+        IOLog("PhxBringup: GC 11.0.1 CGCG+CGLS+CGPG restored to pre-enable values\n");
+    }
+    rlcExitSafeMode();
+    IOLockUnlock(gpuLock);
+    gfxOffAllow();
+    return kIOReturnSuccess;
+}
+
+IOReturn PhxBringup::setGfxOffEnabled(bool enable) {
+    if (!mmio || !gfxOffLock || !gpuReady())
+        return kIOReturnNotReady;
+    if (enable) {
+        if (!gCgPgState)
+            setCgPgEnabled(true);
+        gGfxOffEnable = 1;
+        gfxOffDisallow();
+        gfxOffAllow();
+        IOLog("PhxBringup: kernel-managed GFXOFF enabled (delay=%d ms)\n", gGfxOffDelayMs);
+    } else {
+        gGfxOffEnable = 0;
+        if (gfxOffCall)
+            thread_call_cancel(gfxOffCall);
+        gfxOffDisallow();
+        gfxOffAllow();
+        IOLog("PhxBringup: kernel-managed GFXOFF disabled (GPU awake)\n");
+    }
+    return kIOReturnSuccess;
+}
+
+void PhxBringup::waitSleepUs(uint32_t us) {
+    if (!waitLock) {
+        IOSleep(1);
+        return;
+    }
+    uint64_t deadline = 0;
+    clock_interval_to_deadline(us, kMicrosecondScale, &deadline);
+    IOLockLock(waitLock);
+    IOLockSleepDeadline(waitLock, waitLock, deadline, THREAD_INTERRUPTIBLE);
+    IOLockUnlock(waitLock);
+}
+
+static int phx_gfxoff_sysctl SYSCTL_HANDLER_ARGS {
+    int v = gGfxOffEnable;
+    int err = sysctl_handle_int(oidp, &v, 0, req);
+    if (err || !req->newptr)
+        return err;
+    if (v != 0 && v != 1)
+        return EINVAL;
+    PhxBringup *me = gPhxBringup;
+    if (!me || !me->beginAccess())
+        return ENXIO;
+    const IOReturn r = me->setGfxOffEnabled(v != 0);
+    me->endAccess();
+    return r == kIOReturnSuccess ? 0 : EIO;
+}
+
+static int phx_cgpg_sysctl SYSCTL_HANDLER_ARGS {
+    int v = gCgPgState;
+    int err = sysctl_handle_int(oidp, &v, 0, req);
+    if (err || !req->newptr)
+        return err;
+    if (v != 0 && v != 1)
+        return EINVAL;
+    PhxBringup *me = gPhxBringup;
+    if (!me || !me->beginAccess())
+        return ENXIO;
+    const IOReturn r = me->setCgPgEnabled(v != 0);
+    me->endAccess();
+    return r == kIOReturnSuccess ? 0 : EIO;
 }
 
 uint32_t PhxBringup::rreg(uint32_t reg) const {
@@ -589,9 +957,14 @@ IOReturn PhxBringup::writeReg(uint32_t reg, uint32_t value, uint32_t *readback) 
         return kIOReturnNotReady;
     if ((static_cast<uint64_t>(reg) + 1) * 4 > mmio->getLength())
         return kIOReturnBadArgument;
+    const bool gc = isGcRegRange(reg, 1);
+    if (gc)
+        gfxOffDisallow();
     wreg(reg, value);
     __asm__ __volatile__("mfence" ::: "memory");
     *readback = rreg(reg);
+    if (gc)
+        gfxOffAllow();
     return kIOReturnSuccess;
 }
 
@@ -819,7 +1192,10 @@ bool PhxBringup::vmidFree(uint32_t handle, uint64_t lastSeq) {
             flushLine(p + o);
     }
     if (c.hw) {
-        if (!vmFlushTlb(c.hw)) {
+        gfxOffDisallow();
+        const bool ok = vmFlushTlb(c.hw);
+        gfxOffAllow();
+        if (!ok) {
             IOLockUnlock(gpuLock);
             return false;
         }
@@ -916,8 +1292,12 @@ IOReturn PhxBringup::vmMap(uint32_t handle, uint64_t va, IOMemoryDescriptor *md,
             }
         }
     }
-    if (c.hw && !vmFlushTlb(c.hw))
-        r = kIOReturnTimeout;
+    if (c.hw) {
+        gfxOffDisallow();
+        if (!vmFlushTlb(c.hw))
+            r = kIOReturnTimeout;
+        gfxOffAllow();
+    }
     IOLockUnlock(gpuLock);
     return r;
 }
@@ -936,7 +1316,12 @@ IOReturn PhxBringup::vmUnmap(uint32_t handle, uint64_t va, uint64_t size) {
             flushLine(pte);
         }
     }
-    const bool flushed = !c.hw || vmFlushTlb(c.hw);
+    bool flushed = true;
+    if (c.hw) {
+        gfxOffDisallow();
+        flushed = vmFlushTlb(c.hw);
+        gfxOffAllow();
+    }
     IOLockUnlock(gpuLock);
     return flushed ? kIOReturnSuccess : kIOReturnTimeout;
 }
@@ -1003,9 +1388,12 @@ IOReturn PhxBringup::gpuSubmit(uint32_t handle, bool gfx, const uint64_t *ibVa, 
         }
         IODelay(50);
     }
+    // Ensure GFX is awake before vmBind / HDP flush / doorbell; zero SMU overhead while active
+    gfxOffDisallow();
     const uint32_t vmid = vmBind(handle);
     if (!vmid) {
         const IOReturn result = vmHealthy() ? kIOReturnBusy : kIOReturnTimeout;
+        gfxOffAllow();
         IOLockUnlock(gpuLock);
         return result;
     }
@@ -1049,22 +1437,53 @@ IOReturn PhxBringup::gpuSubmit(uint32_t handle, bool gfx, const uint64_t *ibVa, 
     hdpFlush();
     __asm__ __volatile__("mfence" ::: "memory");
     *reinterpret_cast<volatile uint64_t *>(doorbellMap->getVirtualAddress() + q.dbByte) = q.wptr;
+    gfxOffAllow();
+    armHangLocked();
     IOLockUnlock(gpuLock);
     *seqOut = seq;
     return kIOReturnSuccess;
 }
 
-// Every 500 ms: a queue with unfinished work whose fence has not moved for debug.phx_hang_ms has the waves of its oldest
-// unfinished submission killed, the CP then finishes that submission as if it had ended and the queue moves on.
-void PhxBringup::hangTick(thread_call_param_t self, thread_call_param_t) {
-    PhxBringup *me = static_cast<PhxBringup *>(self);
-    me->hangCheck();
-    me->reapClients();
-    if (me->hangStop)
+bool PhxBringup::hasPendingHangWorkLocked() const {
+    if (retiringClients != nullptr)
+        return true;
+    for (const GpuQueue &q : gq) {
+        if (!q.ready)
+            continue;
+        uint32_t dummy = 0;
+        if (phxQueueOldest(q, queueFence(q), dummy))
+            return true;
+    }
+    return false;
+}
+
+void PhxBringup::armHangLocked() {
+    if (hangArmed || hangStop || isSleeping || !hangCall)
         return;
+    hangArmed = true;
     uint64_t d;
     clock_interval_to_deadline(500, kMillisecondScale, &d);
-    thread_call_enter_delayed(me->hangCall, d);
+    thread_call_enter_delayed(hangCall, d);
+}
+
+// On-demand 500 ms watchdog: armed only while GPU queues have unfinished work or clients are retiring.
+// When both queues and retiringClients are idle, stops re-arming (0 idle wakeups).
+void PhxBringup::hangTick(thread_call_param_t self, thread_call_param_t) {
+    PhxBringup *me = static_cast<PhxBringup *>(self);
+    OSAddAtomic64(1, &gHangTicks);
+    me->hangCheck();
+    me->reapClients();
+    if (!me->gpuLock)
+        return;
+    IOLockLock(me->gpuLock);
+    me->hangArmed = false;
+    if (!me->hangStop && !me->isSleeping && me->hangCall && me->hasPendingHangWorkLocked()) {
+        me->hangArmed = true;
+        uint64_t d;
+        clock_interval_to_deadline(500, kMillisecondScale, &d);
+        thread_call_enter_delayed(me->hangCall, d);
+    }
+    IOLockUnlock(me->gpuLock);
 }
 
 void PhxBringup::hangCheck() {
@@ -1111,11 +1530,11 @@ void PhxBringup::hangCheck() {
 // gfx_v11_0_ring_soft_recovery: SQ_CMD kill (CMD 3) broadcast (MODE 1), limited to one VMID unless `all`, inside RLC
 // safe mode
 void PhxBringup::killWaves(uint32_t vmid, bool all) {
-    wreg(kRegRlcSafeMode, 0x3);                        // CMD | MESSAGE 1: enter
-    for (int i = 0; i < 1000 && (rreg(kRegRlcSafeMode) & 1); i++)
-        IODelay(1);
+    gfxOffDisallow();
+    rlcEnterSafeMode();
     wreg(kRegSqCmd, 0x13u | (all ? 0u : (0x80u | (vmid & 0xfu) << 28)));
-    wreg(kRegRlcSafeMode, 0x1);                        // CMD, MESSAGE 0: exit
+    rlcExitSafeMode();
+    gfxOffAllow();
     OSIncrementAtomic(&gHangKills);
 }
 
@@ -1436,9 +1855,14 @@ IOReturn PhxBringup::readRegs(uint32_t first, uint32_t count, uint32_t *out) {
     uint64_t len = mmio->getLength();
     if ((static_cast<uint64_t>(first) + count) * 4 > len)
         return kIOReturnBadArgument;
+    const bool gc = isGcRegRange(first, count);
+    if (gc)
+        gfxOffDisallow();
     volatile uint32_t *r = reinterpret_cast<volatile uint32_t *>(mmio->getVirtualAddress());
     for (uint32_t i = 0; i < count; i++)
         out[i] = r[first + i];
+    if (gc)
+        gfxOffAllow();
     return kIOReturnSuccess;
 }
 
@@ -1450,6 +1874,14 @@ IOReturn PhxBringup::newUserClient(task_t owningTask, void *securityID, UInt32 t
         sysctl_register_oid(&sysctl__debug_phxbos_flush_bytes);
         sysctl_register_oid(&sysctl__debug_phx_hang_ms);
         sysctl_register_oid(&sysctl__debug_phx_hang_kills);
+        sysctl_register_oid(&sysctl__debug_phx_hang_ticks);
+        sysctl_register_oid(&sysctl__debug_phx_gfxoff);
+        sysctl_register_oid(&sysctl__debug_phx_gfxoff_delay_ms);
+        sysctl_register_oid(&sysctl__debug_phx_gfxoff_active);
+        sysctl_register_oid(&sysctl__debug_phx_gfxoff_entries);
+        sysctl_register_oid(&sysctl__debug_phx_gfxoff_exits);
+        sysctl_register_oid(&sysctl__debug_phx_cgpg);
+        sysctl_register_oid(&sysctl__debug_phx_wait_spin_us);
     }
     if (type != PHXN_UC_TYPE)
         return kIOReturnBadArgument;
@@ -1537,6 +1969,7 @@ void PhxBringup::deferClient(IOAccelPhxNativeClient *client) {
     IOLockLock(gpuLock);
     client->retiringNext = retiringClients;
     retiringClients = client;
+    armHangLocked();
     IOLockUnlock(gpuLock);
 }
 
@@ -2147,18 +2580,30 @@ IOReturn IOAccelPhxNativeClient::doDbgSmu(IOExternalMethodArguments *a) {
     case PHX_PPSMC_TestMessage:
     case PHX_PPSMC_GetPmfwVersion:
     case PHX_PPSMC_GetDriverIfVersion:
+    // Note: VCN (0x06), JPEG (0x21), ISP (0x29), UMSCH (0x2D) are already power-gated by default
+    // on Phoenix; sending PowerDownVcn while VCN is uninitialized stalls MP1 PMFW until reboot.
+    case PHX_PPSMC_PowerUpVcn:
+    case PHX_PPSMC_SetSoftMinGfxclk:
     case PHX_PPSMC_GetEnabledSmuFeatures:
-    case PHX_PPSMC_AllowGfxOff:
-    case PHX_PPSMC_DisallowGfxOff:
+    case PHX_PPSMC_SetHardMinSocclkByFreq:
+    case PHX_PPSMC_SetSoftMinFclk:
+    case PHX_PPSMC_SetSoftMinVcn:
     case PHX_PPSMC_EnableGfxImu:
     case PHX_PPSMC_GetGfxclkFrequency:
     case PHX_PPSMC_GetFclkFrequency:
-    case PHX_PPSMC_SetHardMinGfxClk:
+    case PHX_PPSMC_AllowGfxOff:
+    case PHX_PPSMC_DisallowGfxOff:
     case PHX_PPSMC_SetSoftMaxGfxClk:
-    case PHX_PPSMC_SetHardMinFclkByFreq:
-    case PHX_PPSMC_SetSoftMaxFclkByFreq:
-    case PHX_PPSMC_SetHardMinSocclkByFreq:
+    case PHX_PPSMC_SetHardMinGfxClk:
     case PHX_PPSMC_SetSoftMaxSocclkByFreq:
+    case PHX_PPSMC_SetSoftMaxFclkByFreq:
+    case PHX_PPSMC_SetSoftMaxVcn:
+    case PHX_PPSMC_SetPowerLimitPercentage:
+    case PHX_PPSMC_PowerUpJpeg:
+    case PHX_PPSMC_SetHardMinFclkByFreq:
+    case PHX_PPSMC_SetSoftMinSocclkByFreq:
+    case PHX_PPSMC_AllowZstates:
+    case PHX_PPSMC_IspStutterOff_MmhubPgEn:
         break;
     default:
         return kIOReturnNotPermitted;
@@ -2426,16 +2871,28 @@ IOReturn IOAccelPhxNativeClient::doWaitSeq(IOExternalMethodArguments *a) {
         uint64_t timeout = a->scalarInput[1];
         if (timeout > PHXN_WAIT_CAP_NS)
             timeout = PHXN_WAIT_CAP_NS;
+        int spinUs = gWaitSpinUs;
+        if (spinUs < 0)
+            spinUs = 0;
+        else if (spinUs > 1000)
+            spinUs = 1000;
+        const uint64_t spinNs = static_cast<uint64_t>(spinUs) * 1000ull;
+        const uint64_t startAbs = mach_absolute_time();
         uint64_t retired = owner->gpuRetired();
-        for (uint64_t waited = 0; retired < target && waited < timeout; ) {
-            if (waited < 1000000ull) {
-                // Short wait (< 1 ms): fast poll with 50 us delay for low latency
-                IODelay(50);
-                waited += 50000ull;
+        while (retired < target) {
+            uint64_t elapsedNs = 0;
+            absolutetime_to_nanoseconds(mach_absolute_time() - startAbs, &elapsedNs);
+            if (elapsedNs >= timeout)
+                break;
+            if (elapsedNs < spinNs) {
+                IODelay(10);
+            } else if (elapsedNs < 2000000ull) {
+                // Microsecond-deadline sleep lets the CPU core enter C1/CC6 immediately instead of spinning
+                owner->waitSleepUs(150);
+            } else if (elapsedNs < 10000000ull) {
+                owner->waitSleepUs(500);
             } else {
-                // Extended wait (>= 1 ms): yield CPU to scheduler to avoid starving WindowServer & system threads
                 IOSleep(1);
-                waited += 1000000ull;
             }
             retired = owner->gpuRetired();
         }
