@@ -1147,9 +1147,10 @@ static SInt64 gCntIopVsyncWaits, gCntIopVsyncLate;
 bool NVDisplayPipe::isTransactionComplete(IOAccelDisplayPipeTransaction2 *)
 {
     if (gNvIop == 0 || nvAccelIopAsyncBusy(this)) return false;
-    if (!gIopVsync || !gPhxFrameAbs || !fIopVblSeq || __atomic_load_n(&gPhxBacklightDark, __ATOMIC_ACQUIRE)) { fIopVblSeq = 0; return true; }
+    const uint64_t frameAbs = __atomic_load_n(&gPhxFrameAbs, __ATOMIC_ACQUIRE);
+    if (!gIopVsync || !frameAbs || !fIopVblSeq || __atomic_load_n(&gPhxBacklightDark, __ATOMIC_ACQUIRE)) { fIopVblSeq = 0; return true; }
     if (__atomic_load_n(&gPhxVblSeq, __ATOMIC_ACQUIRE) != fIopVblSeq) { fIopVblSeq = 0; return true; }
-    if (mach_absolute_time() - gIopLastAbs > 2 * gPhxFrameAbs) { OSAddAtomic64(1, &gCntIopVsyncLate); fIopVblSeq = 0; return true; }
+    if (mach_absolute_time() - gIopLastAbs > 2 * frameAbs) { OSAddAtomic64(1, &gCntIopVsyncLate); fIopVblSeq = 0; return true; }
     OSAddAtomic64(1, &gCntIopVsyncWaits);
     return false;
 }
@@ -1245,8 +1246,9 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
         ALOG("iop: bench: reading the %ux%u source took %llu us (sum 0x%x)", w, h, ns / 1000, sum);
     }
     const uint64_t t0 = mach_absolute_time();
-    if (gPhxFrameAbs) {
-        const uint64_t prev = gIopLastAbs, fr = gPhxFrameAbs;
+    const uint64_t fr = __atomic_load_n(&gPhxFrameAbs, __ATOMIC_ACQUIRE);
+    if (fr) {
+        const uint64_t prev = gIopLastAbs;
         gIopLastAbs = t0;
         if (prev && t0 > prev) {
             const uint64_t g = t0 - prev;

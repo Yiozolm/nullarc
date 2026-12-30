@@ -45,6 +45,7 @@ SYSCTL_INT(_debug, OID_AUTO, phxfb_alias, CTLFLAG_RW | CTLFLAG_LOCKED, &gAlias, 
 static int gVblStaged = 1;
 static int gVblIdleCoalesce = 1;
 static int gVblOnDemand = 1;
+static int gVblSlot1IdleHz = 2; // 0 = off (keep active/DRR Hz), 1..10 = slow-pace Slot 1 when Slot 0 is disabled & idle
 static int gVblEnMask = 0;
 static SInt64 gVblN, gVblLateUsSum, gVblLateUsMax, gVblStops, gVblKicks;
 uint64_t gPhxVblLastAbs, gPhxFrameAbs;
@@ -75,6 +76,8 @@ SYSCTL_INT(_debug, OID_AUTO, phxfb_vbl_idle_coalesce, CTLFLAG_RW | CTLFLAG_LOCKE
 SYSCTL_PROC(_debug, OID_AUTO, phxfb_vbl_ondemand, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN,
             NULL, 0, phxfb_vbl_ondemand_sysctl, "I",
             "1 = stop VBL timer when all VBL interrupt slots are disabled (0 Hz static idle), 0 = always tick");
+SYSCTL_INT(_debug, OID_AUTO, phxfb_vbl_slot1_idle_hz, CTLFLAG_RW | CTLFLAG_LOCKED, &gVblSlot1IdleHz, 0,
+           "idle VBL heartbeat Hz when Slot 0 is disabled and DRR is idle (0 = off, 1..10, default 2)");
 SYSCTL_INT(_debug, OID_AUTO, phxfb_vbl_en_mask, CTLFLAG_RD | CTLFLAG_LOCKED, &gVblEnMask, 0,
            "bitmask of currently enabled VBL interrupt slots");
 SYSCTL_QUAD(_debug, OID_AUTO, phxfb_vbl_n, CTLFLAG_RD | CTLFLAG_LOCKED, &gVblN, "VBL ticks fired");
@@ -112,6 +115,7 @@ SYSCTL_PROC(_debug, OID_AUTO, phxfb_hdmi, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOC
 
 static struct sysctl_oid *const kFbOids[] = { &sysctl__debug_phxfb_alias, &sysctl__debug_phxfb_vbl_staged,
                                               &sysctl__debug_phxfb_vbl_idle_coalesce, &sysctl__debug_phxfb_vbl_ondemand,
+                                              &sysctl__debug_phxfb_vbl_slot1_idle_hz,
                                               &sysctl__debug_phxfb_vbl_en_mask, &sysctl__debug_phxfb_vbl_n,
                                               &sysctl__debug_phxfb_vbl_stops, &sysctl__debug_phxfb_vbl_kicks,
                                               &sysctl__debug_phxfb_vbl_late_us_sum, &sysctl__debug_phxfb_vbl_late_us_max,
@@ -332,7 +336,7 @@ public:
             OSAddAtomic64(1, &gVblKicks);
             const uint64_t now = mach_absolute_time();
             uint64_t delay;
-            const uint64_t delayNs = (wasStopped || wasSlow) ? 1000000ull : fFrameNs;
+            const uint64_t delayNs = (wasStopped || wasSlow) ? 1000000ull : __atomic_load_n(&fFrameNs, __ATOMIC_ACQUIRE);
             nanoseconds_to_absolutetime(delayNs, &delay);
             const uint64_t next = now + delay;
             __atomic_store_n(&fVblNext, next, __ATOMIC_RELEASE);
@@ -390,7 +394,7 @@ private:
                 if (me->computeVblEnMask() == 0 && __atomic_load_n(&gPhxVsyncPending, __ATOMIC_ACQUIRE) == 0) {
                     const uint64_t now = mach_absolute_time();
                     uint64_t target = (lastPres != 0) ? (lastPres + idleAbs + near) : (now + idleAbs);
-                    uint64_t minStep; nanoseconds_to_absolutetime(me->fFrameNs, &minStep);
+                    uint64_t minStep; nanoseconds_to_absolutetime(__atomic_load_n(&me->fFrameNs, __ATOMIC_ACQUIRE), &minStep);
                     if (target < now + minStep) target = now + minStep;
                     __atomic_store_n(&me->fVblNext, target, __ATOMIC_RELEASE);
                     thread_call_enter_delayed(me->fVblTimer, target);
@@ -413,16 +417,45 @@ private:
         // While display is asleep (fBlDark) and a VBL slot is still enabled, keep a 2 Hz VBL heartbeat instead of
         // stopping completely: IOAcceleratorFamily2 / CoreDisplay power-down flushes arrive up to ~15 s after
         // displayPower(false) and deadlock WindowServer forever if VBL callbacks stop firing (b55302b regression).
+        // On a static awake desktop where Slot 0 (IOFramebuffer) is disabled and only Slot 1 (IOAccelDisplayPipe)
+        // stays armed, slow-pace VBL to debug.phxfb_vbl_slot1_idle_hz (default 2 Hz) once DRR is idle; any present
+        // or Slot 0 re-enable wakes the timer within 1 ms via kickVblTimer().
         const bool nowDark = me->fBlDark;
-        const uint64_t periodNs = nowDark ? 500000000ull : me->fFrameNs;
+        const int s1Hz = __atomic_load_n(&gVblSlot1IdleHz, __ATOMIC_ACQUIRE);
+        const bool slot1IdleSlow = !nowDark && onDemand && s1Hz >= 1 && s1Hz <= 10
+            && (enMask != 0) && ((enMask & 1) == 0)
+            && __atomic_load_n(&gPhxVsyncPending, __ATOMIC_ACQUIRE) == 0
+            && (!gDrrEnable || __atomic_load_n(&gDrrInIdle, __ATOMIC_ACQUIRE) != 0)
+            && !active;
+        bool slow = nowDark || slot1IdleSlow;
+        uint64_t periodNs = nowDark ? 500000000ull
+                          : slot1IdleSlow ? (1000000000ull / (uint64_t)s1Hz)
+                          : __atomic_load_n(&me->fFrameNs, __ATOMIC_ACQUIRE);
+        __atomic_store_n(&me->fVblSlowWait, slow ? 1 : 0, __ATOMIC_SEQ_CST);
+        if (slot1IdleSlow &&
+            ((me->computeVblEnMask() & 1) != 0 || __atomic_load_n(&gPhxVsyncPending, __ATOMIC_ACQUIRE) != 0)) {
+            slow = false;
+            periodNs = __atomic_load_n(&me->fFrameNs, __ATOMIC_ACQUIRE);
+            __atomic_store_n(&me->fVblSlowWait, 0, __ATOMIC_RELEASE);
+        }
         uint64_t period; nanoseconds_to_absolutetime(periodNs, &period);
         const uint64_t now = mach_absolute_time();
         const uint64_t prevNext = __atomic_load_n(&me->fVblNext, __ATOMIC_ACQUIRE);
-        const uint64_t next = (!nowDark && prevNext && prevNext + period > now) ? prevNext + period : now + period;
-        __atomic_store_n(&me->fVblSlowWait, nowDark ? 1 : 0, __ATOMIC_RELEASE);
+        const uint64_t next = (!slow && prevNext && prevNext + period > now) ? prevNext + period : now + period;
         __atomic_store_n(&me->fVblNext, next, __ATOMIC_RELEASE);
         uint64_t lead; nanoseconds_to_absolutetime(1500000, &lead);
-        thread_call_enter_delayed(me->fVblTimer, (useStaged && next > lead) ? next - lead : next);
+        thread_call_enter_delayed(me->fVblTimer, (!slow && useStaged && next > lead) ? next - lead : next);
+        if (slow) {
+            __atomic_thread_fence(__ATOMIC_SEQ_CST);
+            if (__atomic_load_n(&me->fVblSlowWait, __ATOMIC_ACQUIRE) == 0) {
+                // Concurrent kickVblTimer() cleared fVblSlowWait while we were arming the slow deadline;
+                // ensure the wakeup stays at 1 ms rather than waiting out the slow period.
+                uint64_t fastDelay; nanoseconds_to_absolutetime(1000000ull, &fastDelay);
+                const uint64_t fastNext = mach_absolute_time() + fastDelay;
+                __atomic_store_n(&me->fVblNext, fastNext, __ATOMIC_RELEASE);
+                thread_call_enter_delayed(me->fVblTimer, fastNext);
+            }
+        }
     }
 
     // DCN 3.1.4 AUX0 DPCD helper (segment 2 base 0x34c0 + 0x1f50 = 0x5410)
@@ -511,8 +544,11 @@ private:
         const uint32_t actualMilliHz = (uint32_t)(((uint64_t)fVTotal * fBaseMaxMilliHz + (vt / 2)) / vt);
         if (actualMilliHz != fCurMilliHz) {
             fCurMilliHz = actualMilliHz;
-            fFrameNs = 1000000000000ull / actualMilliHz;
-            nanoseconds_to_absolutetime(fFrameNs, &gPhxFrameAbs);
+            const uint64_t frameNs = 1000000000000ull / actualMilliHz;
+            uint64_t frameAbs = 0;
+            nanoseconds_to_absolutetime(frameNs, &frameAbs);
+            __atomic_store_n(&fFrameNs, frameNs, __ATOMIC_RELEASE);
+            __atomic_store_n(&gPhxFrameAbs, frameAbs, __ATOMIC_RELEASE);
             gDrrCurHz = (int)((actualMilliHz + 500u) / 1000u);
             OSAddAtomic64(1, &gDrrTransitions);
         }
@@ -566,7 +602,7 @@ public:
                 if (auxXfer(8, 0x107, &nb, 1) >= 0) fMsaIgnoreSet = true;
             }
             gDrrEnable = 1;
-            drrApplyTargetLocked(drrActiveTargetMilliHz(), false);
+            drrApplyTargetLocked(fBlDark ? drrIdleTargetMilliHz() : drrActiveTargetMilliHz(), fBlDark);
             PFBLOG("DRR: enabled (base=%u.%03u Hz, range=%d..%d Hz, msa_ignore=%d)",
                    fBaseMaxMilliHz / 1000, fBaseMaxMilliHz % 1000, gDrrMinHz, gDrrMaxHz, fMsaIgnoreSet ? 1 : 0);
         } else {
@@ -639,7 +675,7 @@ public:
         volatile uint32_t *r = (volatile uint32_t *)fMmio->getVirtualAddress();
         const bool wasDrr = gDrrEnable != 0;
         r[0x4ff3u] = 0u; r[0x4ff0u] = 0u; r[0x4ff1u] = 0u;
-        IODelay(25000);
+        IOSleep(25);
         measureRefresh();
         fBaseMaxMilliHz = fRefreshMilliHz;
         fCurMilliHz = fRefreshMilliHz;
@@ -647,8 +683,10 @@ public:
         gDrrMaxHz = gDrrCurHz;
         setProperty("PhxFBRefreshMilliHz", fRefreshMilliHz, 32);
         if (fHTotal) { setProperty("PhxFBHTotal", fHTotal, 32); setProperty("PhxFBVTotal", fVTotal, 32); }
-        nanoseconds_to_absolutetime(fFrameNs, &gPhxFrameAbs);
-        if (wasDrr) drrApplyTargetLocked(drrActiveTargetMilliHz(), false);
+        uint64_t frameAbs = 0;
+        nanoseconds_to_absolutetime(__atomic_load_n(&fFrameNs, __ATOMIC_ACQUIRE), &frameAbs);
+        __atomic_store_n(&gPhxFrameAbs, frameAbs, __ATOMIC_RELEASE);
+        if (wasDrr) drrApplyTargetLocked(fBlDark ? drrIdleTargetMilliHz() : drrActiveTargetMilliHz(), fBlDark);
         IOLockUnlock(fDrrLock);
         return kIOReturnSuccess;
     }
@@ -725,7 +763,7 @@ private:
         for (uint32_t k : kStd) if (mhz > k * 49 / 50 && mhz < k * 51 / 50) { mhz = k; break; }
         if (mhz < 24000 || mhz > 360000) { PFBLOG("refresh: %u mHz measured, out of range - 60 Hz assumed", mhz); return; }
         fRefreshMilliHz = mhz; fHTotal = ht; fVTotal = vt;
-        fFrameNs = 1000000000000ull / mhz;
+        __atomic_store_n(&fFrameNs, 1000000000000ull / mhz, __ATOMIC_RELEASE);
         fPanelTimingValid = phx::decodePanelTiming(timingBefore, timingAfter, fWidth, fHeight, mhz, fPanelTiming);
         PFBLOG("refresh: OTG0 %ux%u totals, %u frames in %llu us -> %u.%03u Hz", ht, vt, frames, ns / 1000, mhz / 1000, mhz % 1000);
     }
@@ -787,9 +825,19 @@ public:
             fBlDark = true;
             __atomic_store_n(&gPhxBacklightDark, 1, __ATOMIC_RELEASE);
             if (fBacklight) backlightWrite(0);
+            if (gDrrEnable && fDrrLock) {
+                IOLockLock(fDrrLock);
+                if (gDrrEnable) drrApplyTargetLocked(drrIdleTargetMilliHz(), true);
+                IOLockUnlock(fDrrLock);
+            }
         } else {
             fBlDark = false;
             __atomic_store_n(&gPhxBacklightDark, 0, __ATOMIC_RELEASE);
+            if (gDrrEnable && fDrrLock) {
+                IOLockLock(fDrrLock);
+                if (gDrrEnable) drrApplyTargetLocked(drrActiveTargetMilliHz(), false);
+                IOLockUnlock(fDrrLock);
+            }
             __atomic_store_n(&fVblNext, 0, __ATOMIC_RELEASE);
             if (fBacklight) backlightWrite(fBlSaved ? fBlSaved : kBlMax);
             kickVblTimer(true);
@@ -1709,9 +1757,12 @@ bool PhxAMDFB::start(IOService *provider)
         gDrrMaxHz = gDrrCurHz;
         setProperty("PhxFBRefreshMilliHz", fRefreshMilliHz, 32);
         if (fHTotal) { setProperty("PhxFBHTotal", fHTotal, 32); setProperty("PhxFBVTotal", fVTotal, 32); }   // the AGDC's panel timing
-        nanoseconds_to_absolutetime(fFrameNs, &gPhxFrameAbs);
+        const uint64_t startFrameNs = __atomic_load_n(&fFrameNs, __ATOMIC_ACQUIRE);
+        uint64_t startFrameAbs = 0;
+        nanoseconds_to_absolutetime(startFrameNs, &startFrameAbs);
+        __atomic_store_n(&gPhxFrameAbs, startFrameAbs, __ATOMIC_RELEASE);
         fVblTimer = thread_call_allocate(vblFire, this);
-        if (fVblTimer) { uint64_t d; clock_interval_to_deadline((uint32_t)(fFrameNs / 1000), kMicrosecondScale, &d); __atomic_store_n(&fVblArmed, 1, __ATOMIC_RELEASE); __atomic_store_n(&fVblNext, d, __ATOMIC_RELEASE); thread_call_enter_delayed(fVblTimer, d); }
+        if (fVblTimer) { uint64_t d; clock_interval_to_deadline((uint32_t)(startFrameNs / 1000), kMicrosecondScale, &d); __atomic_store_n(&fVblArmed, 1, __ATOMIC_RELEASE); __atomic_store_n(&fVblNext, d, __ATOMIC_RELEASE); thread_call_enter_delayed(fVblTimer, d); }
         static IOPMPowerState states[2] = {
             { 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
             { 1, kIOPMDeviceUsable, kIOPMPowerOn, kIOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0 },
@@ -1743,7 +1794,7 @@ void PhxAMDFB::stop(IOService *provider)
     OSSafeReleaseNULL(fVa);
     poolFree();
     if (fVblTimer) { thread_call_cancel(fVblTimer); while (!thread_call_free(fVblTimer)) { thread_call_cancel(fVblTimer); IOSleep(5); } fVblTimer = nullptr; }
-    gPhxFrameAbs = 0;
+    __atomic_store_n(&gPhxFrameAbs, 0ull, __ATOMIC_RELEASE);
     if (fDrrLock) {
         if (gDrrEnable) setDrrEnabled(false);
         IOLockFree(fDrrLock);
