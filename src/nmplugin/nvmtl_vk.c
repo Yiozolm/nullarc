@@ -785,6 +785,16 @@ static int nvmtl_vk_initialize(void)
             g_pdev = pds[i]; pp = candidate; matches++;
         }
     }
+    if (matches == 0 && n == 1 && g_vendor == 0x1002) {
+        VkPhysicalDeviceProperties candidate; pvkGetPhysicalDeviceProperties(pds[0], &candidate);
+        const int phxAccel = g_pci_device == 0x15bfu || g_pci_device == 0x15c8u || g_pci_device == 0x1900u || g_pci_device == 0x1901u;
+        const int phxIcd = candidate.deviceID == 0x15bfu || candidate.deviceID == 0x15c8u || candidate.deviceID == 0x1900u || candidate.deviceID == 0x1901u;
+        if (candidate.vendorID == g_vendor && phxAccel && phxIcd) {
+            g_pdev = pds[0]; pp = candidate; matches = 1;
+            nvlog("vk: single RADV Phoenix/Hawk Point ICD device %04x:%04x matched accelerator %04x:%04x",
+                  candidate.vendorID, candidate.deviceID, g_vendor, g_pci_device);
+        }
+    }
     if (matches != 1) {
         nvlog("vk: expected one physical device for accelerator %04x:%04x, found %u", g_vendor, g_pci_device, matches);
         g_pdev = VK_NULL_HANDLE; return -1;
@@ -1268,6 +1278,39 @@ static pthread_mutex_t nvmtl_submit_mutex;
 static uint64_t g_res3_made, g_res3_madesys, g_res3_off, g_res3_on, g_res3_off_b, g_res3_on_b;
 void nvmtl_vk_res3_stats(uint64_t out[6]) { out[0] = g_res3_made; out[1] = g_res3_madesys; out[2] = g_res3_off; out[3] = g_res3_on;
     out[4] = g_res3_off_b >> 20; out[5] = g_res3_on_b >> 20; }
+static int nvmtl_vk_sparse_on(void);
+#define NVMTL_FENCE_POOL_MAX 64
+static pthread_mutex_t g_fence_lock = PTHREAD_MUTEX_INITIALIZER;
+static VkFence g_fence_pool[NVMTL_FENCE_POOL_MAX];
+static unsigned g_nfence_pool;
+static _Atomic uint64_t g_fence_hits, g_fence_misses;
+static VkResult nvmtl_fence_pop(VkFence *out)
+{
+    VkFence f = VK_NULL_HANDLE;
+    pthread_mutex_lock(&g_fence_lock);
+    if (g_nfence_pool) f = g_fence_pool[--g_nfence_pool];
+    pthread_mutex_unlock(&g_fence_lock);
+    if (f != VK_NULL_HANDLE) {
+        if (pvkResetFences(g_dev, 1, &f) == VK_SUCCESS) {
+            atomic_fetch_add(&g_fence_hits, 1);
+            *out = f;
+            return VK_SUCCESS;
+        }
+        pvkDestroyFence(g_dev, f, NULL);
+    }
+    atomic_fetch_add(&g_fence_misses, 1);
+    VkFenceCreateInfo fci = { VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, NULL, 0 };
+    return pvkCreateFence(g_dev, &fci, NULL, out);
+}
+static void nvmtl_fence_push(VkFence f)
+{
+    if (f == VK_NULL_HANDLE) return;
+    int kept = 0;
+    pthread_mutex_lock(&g_fence_lock);
+    if (g_nfence_pool < NVMTL_FENCE_POOL_MAX) { g_fence_pool[g_nfence_pool++] = f; kept = 1; }
+    pthread_mutex_unlock(&g_fence_lock);
+    if (!kept) pvkDestroyFence(g_dev, f, NULL);
+}
 static int nvmtl_vk_sparse_on(void)
 {
     static int on = -1;
@@ -1287,13 +1330,13 @@ static int nvmtl_vk_sparse_bind(VkBuffer b, int unbind_first, VkDeviceMemory mem
     if (mem) mb[n++] = (VkSparseMemoryBind){ 0, size, mem, 0, 0 };
     VkSparseBufferMemoryBindInfo bbi = { b, n, mb };
     VkBindSparseInfo bsi = { VK_STRUCTURE_TYPE_BIND_SPARSE_INFO, NULL, 0, NULL, 1, &bbi, 0, NULL, 0, NULL, 0, NULL };
-    VkFenceCreateInfo fci = { VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, NULL, 0 }; VkFence f = VK_NULL_HANDLE;
-    if (pvkCreateFence(g_dev, &fci, NULL, &f) != VK_SUCCESS) return -1;
+    VkFence f = VK_NULL_HANDLE;
+    if (nvmtl_fence_pop(&f) != VK_SUCCESS) return -1;
     pthread_mutex_lock(&nvmtl_submit_mutex);
     VkResult r = g_state == 1 ? pvkQueueBindSparse(g_queue, 1, &bsi, f) : VK_ERROR_DEVICE_LOST;
     pthread_mutex_unlock(&nvmtl_submit_mutex);
     if (r == VK_SUCCESS) r = pvkWaitForFences(g_dev, 1, &f, VK_TRUE, 5000000000ull);
-    pvkDestroyFence(g_dev, f, NULL);
+    if (r == VK_SUCCESS) nvmtl_fence_push(f); else pvkDestroyFence(g_dev, f, NULL);
     if (r != VK_SUCCESS) nvlog("residency (res3): vkQueueBindSparse(%s%s, %llu MB) -> %d", unbind_first ? "unbind + " : "",
                                mem ? "bind" : "nothing", (unsigned long long)(size >> 20), r);
     return r == VK_SUCCESS ? 0 : -1;
@@ -2692,12 +2735,24 @@ static int nvmtl_wit_ready(void)
     return st > 0;
 }
 static uint32_t nvmtl_wit_read(uint32_t s) { return ((volatile uint32_t *)g_wit.map)[s % NVMTL_WIT_SLOTS]; }
+static int nvmtl_wit_skip_amd(void)
+{
+    static int skip = -1;
+    if (skip < 0) {
+        const char *e = getenv("NVMTL_FORCE_WITNESS");
+        skip = (nvmtl_vk_vendor() == 0x1002) && !(e && e[0] == '1');
+        if (skip) nvlog("vk: AMD native RELEASE_MEM fence certifies pool reuse (skipping per-submit witness fill; NVMTL_FORCE_WITNESS=1 forces witness)");
+    }
+    return skip;
+}
 static uint32_t nvmtl_wit_record(nvk_cmdbuf *c)
 {
     /* A command buffer that ran compiled machine code is never certified for reuse: the program, its
      * constant bank and its launch descriptor come from this pool's upload memory outside what the
      * witness proves finished, so a kept pool could be overwritten while the GPU still reads them. */
-    if (c->in_rp || c->direct_sass || !nvmtl_wit_ready()) { __atomic_add_fetch(&g_wit_blind, 1, __ATOMIC_RELAXED); return NVMTL_WSEQ_BLIND; }
+    if (c->in_rp || c->direct_sass) { __atomic_add_fetch(&g_wit_blind, 1, __ATOMIC_RELAXED); return NVMTL_WSEQ_BLIND; }
+    if (nvmtl_wit_skip_amd()) return 0;
+    if (!nvmtl_wit_ready()) { __atomic_add_fetch(&g_wit_blind, 1, __ATOMIC_RELAXED); return NVMTL_WSEQ_BLIND; }
     uint32_t s;
     do s = __atomic_add_fetch(&g_wit_seq, 1, __ATOMIC_RELAXED); while (s == 0 || s == NVMTL_WSEQ_BLIND);
     VkMemoryBarrier toT = { VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL, VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT };
@@ -3628,8 +3683,9 @@ static int nvmtl_rp_light(void)
     static int on = -1;
     if (on < 0) {
         const char *e = getenv("NVMTL_RP_LIGHT");
-        on = e && e[0] == '1' && getprogname() && !strcmp(getprogname(), "WindowServer");
-        if (on) nvlog("render passes: entry dependency only (NVMTL_RP_LIGHT=1)");
+        const int isWs = getprogname() && !strcmp(getprogname(), "WindowServer");
+        on = isWs && (e ? (e[0] == '1') : (nvmtl_vk_vendor() == 0x1002));
+        if (on) nvlog("render passes: entry dependency only (NVMTL_RP_LIGHT=%s)", e ? e : "default-amd");
     }
     return on;
 }
@@ -5840,8 +5896,8 @@ int nvmtl_vk_submit_begin_at(nvk_cmdbuf *c, nvmtl_inflight *f, const char *who)
     VkResult result = pvkEndCommandBuffer(c->cb);
     const uint64_t sB = nvmtl_perf_now();
     if (result != VK_SUCCESS) { nvmtl_cmd_retire(c); return -1; }
-    VkFenceCreateInfo fci = { VK_STRUCTURE_TYPE_FENCE_CREATE_INFO }; VkFence fence;
-    result = pvkCreateFence(g_dev, &fci, NULL, &fence);
+    VkFence fence = VK_NULL_HANDLE;
+    result = nvmtl_fence_pop(&fence);
     const uint64_t sC = nvmtl_perf_now();
     if (result != VK_SUCCESS) { nvmtl_cmd_retire(c); return -1; }
     nvmtl_prologue *const pre = &f->pre;
@@ -5963,7 +6019,7 @@ int nvmtl_vk_submit_finish(nvmtl_inflight *f)
         }
         pvkDestroyQueryPool(g_dev, (VkQueryPool)c->pt_pool, NULL); c->pt_pool = NULL; c->pt_n = 0;
     }
-    pvkDestroyFence(g_dev, fence, NULL);
+    nvmtl_fence_push(fence);
     if (c->nsets > g_peak_sets) { g_peak_sets = c->nsets; nvlog("vk: commit high-water: %u descriptor sets = %u draws in one command buffer (%u pools open)", c->nsets, c->nsets / 2, g_ndescPools); }
     if (c->nfb > g_peak_fbs) g_peak_fbs = c->nfb;
     if (c->skipped) nvlog("vk: commit with %u draws/dispatches SKIPPED (no descriptor set could be allocated)", c->skipped);

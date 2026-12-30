@@ -96,6 +96,13 @@ int main() {
     race=false;
     reset(); haveAMD=true; registry[2].vendor=0x9999;
     assert(nvmtl_vk_vendor()==0 && !g_accelerator_id);
+    // Single Phoenix1 (1002:15bf) accelerator paired with legacy RADV ICD reporting 1002:1900.
+    reset(); registry[2].vendor=0x1002; registry[2].device=0x15bf;
+    assert(nvmtl_vk_vendor()==0x1002 && g_pci_device==0x15bf);
+    count=1; enumeration=VK_SUCCESS; devices[0]={0x1002,0x1900};
+    assert(select_device()==0 && g_pdev==1);
+    devices[0]={0x1002,0x744c}; // Non-Phoenix AMD card must still fail closed.
+    assert(select_device()==-1 && !g_pdev);
 }
 '''
         device = (ROOT / 'src/nmplugin/NVMTLDevice.m').read_text()
