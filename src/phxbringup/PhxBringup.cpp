@@ -28,7 +28,7 @@
 #include "PhxPendingFences.h"
 #include "PhxRange.h"
 
-#define PHX_KEXT_BUILD 38u
+#define PHX_KEXT_BUILD 39u
 
 // debug.phxbos_flush: how a client's BOs are made coherent around each submission and each completed wait.
 // 2 = clflush every line (the bring-up way), 1 = clflushopt (the same lines, pipelined), 0 = none (the GPU maps system
@@ -507,7 +507,13 @@ void PhxBringup::stop(IOService *provider) {
     __atomic_store_n(&stopped, true, __ATOMIC_RELEASE);
     if (gPhxBringup == this)
         gPhxBringup = nullptr;
-    gGfxOffEnable = 0;
+    __atomic_store_n(&gGfxOffEnable, 0, __ATOMIC_RELEASE);
+    if (gfxOffLock) {
+        // Serialize with gfxOffIdleWork()/gfxOffAllow() checking isStopped() under gfxOffLock
+        // so no thread can re-arm gfxOffCall after thread_call_cancel_wait() below.
+        IOLockLock(gfxOffLock);
+        IOLockUnlock(gfxOffLock);
+    }
     // Existing entry points have left before the writer lock is granted.
     const bool quarantine = gq[0].ready || gq[1].ready || sysBuf;
     if (quarantine)
@@ -661,14 +667,20 @@ void PhxBringup::gfxOffDisallow() {
         if (gfxOffCall)
             thread_call_cancel(gfxOffCall);
         uint32_t resp = 0, after = 0;
-        if (smuMessage(PHX_PPSMC_DisallowGfxOff, 0, &resp, &after) == kIOReturnSuccess && resp == 1u) {
+        IOReturn r = smuMessage(PHX_PPSMC_DisallowGfxOff, 0, &resp, &after);
+        if (r != kIOReturnSuccess || resp != 1u) {
+            IODelay(200);
+            resp = 0;
+            after = 0;
+            r = smuMessage(PHX_PPSMC_DisallowGfxOff, 0, &resp, &after);
+        }
+        if (r == kIOReturnSuccess && resp == 1u) {
             gfxOffAllowed = false;
             gGfxOffActive = 0;
             OSAddAtomic64(1, &gGfxOffExits);
         } else {
-            gfxOffAllowed = false;
-            gGfxOffActive = 0;
-            IOLog("PhxBringup: DisallowGfxOff SMU resp=0x%x\n", resp);
+            IOLog("PhxBringup: DisallowGfxOff failed after retry (r=0x%x resp=0x%x); keeping gfxOffAllowed=true\n",
+                  static_cast<unsigned>(r), resp);
         }
     }
     IOLockUnlock(gfxOffLock);
@@ -700,32 +712,38 @@ void PhxBringup::gfxOffIdleTick(thread_call_param_t self, thread_call_param_t) {
 }
 
 void PhxBringup::gfxOffIdleWork() {
-    if (!beginAccess())
+    // Do NOT call beginAccess() here: stop() holds IORWLockWrite(lifecycleLock) while waiting in
+    // thread_call_cancel_wait(gfxOffCall), so acquiring IORWLockRead(lifecycleLock) here would ABBA deadlock.
+    // stop() sets stopped=true and drains gfxOffCall before freeing gpuLock/gfxOffLock/smuLock/mmio.
+    if (isStopped() || !gpuLock || !gfxOffLock || !__atomic_load_n(&gGfxOffEnable, __ATOMIC_ACQUIRE) ||
+        isSleeping || !gpuReady())
         return;
-    if (!gpuLock || !gfxOffLock || !gGfxOffEnable || isSleeping || !gpuReady()) {
-        endAccess();
-        return;
-    }
     // Lock hierarchy: gpuLock -> gfxOffLock -> smuLock (strict leaf)
     IOLockLock(gpuLock);
+    if (isStopped() || !__atomic_load_n(&gGfxOffEnable, __ATOMIC_ACQUIRE) || isSleeping || !gpuReady()) {
+        IOLockUnlock(gpuLock);
+        return;
+    }
     const bool queuesIdle = (gpuRetiredLocked() >= gSeq);
     if (!queuesIdle) {
         IOLockUnlock(gpuLock);
-        int delayMs = gGfxOffDelayMs;
-        if (delayMs < 20)
-            delayMs = 20;
-        else if (delayMs > 5000)
-            delayMs = 5000;
-        if (gGfxOffEnable && !isSleeping && !isStopped() && gfxOffCall) {
+        IOLockLock(gfxOffLock);
+        if (__atomic_load_n(&gGfxOffEnable, __ATOMIC_ACQUIRE) && !isSleeping && !isStopped() && gfxOffCall) {
+            int delayMs = gGfxOffDelayMs;
+            if (delayMs < 20)
+                delayMs = 20;
+            else if (delayMs > 5000)
+                delayMs = 5000;
             uint64_t d = 0;
             clock_interval_to_deadline(static_cast<uint32_t>(delayMs), kMillisecondScale, &d);
             thread_call_enter_delayed(gfxOffCall, d);
         }
-        endAccess();
+        IOLockUnlock(gfxOffLock);
         return;
     }
     IOLockLock(gfxOffLock);
-    if (gfxOffRef == 0 && !gfxOffAllowed && gGfxOffEnable && !isSleeping && !isStopped()) {
+    if (gfxOffRef == 0 && !gfxOffAllowed && __atomic_load_n(&gGfxOffEnable, __ATOMIC_ACQUIRE) &&
+        !isSleeping && !isStopped()) {
         uint32_t resp = 0, after = 0;
         if (smuMessage(PHX_PPSMC_AllowGfxOff, 0, &resp, &after) == kIOReturnSuccess && resp == 1u) {
             gfxOffAllowed = true;
@@ -737,7 +755,6 @@ void PhxBringup::gfxOffIdleWork() {
     }
     IOLockUnlock(gfxOffLock);
     IOLockUnlock(gpuLock);
-    endAccess();
 }
 
 IOReturn PhxBringup::setCgPgEnabled(bool enable) {
@@ -841,14 +858,18 @@ IOReturn PhxBringup::setGfxOffEnabled(bool enable) {
 }
 
 void PhxBringup::waitSleepUs(uint32_t us) {
+    if (us == 0)
+        return;
     if (!waitLock) {
         IOSleep(1);
         return;
     }
+    if (us > 1000u)
+        us = 1000u;
     uint64_t deadline = 0;
     clock_interval_to_deadline(us, kMicrosecondScale, &deadline);
     IOLockLock(waitLock);
-    IOLockSleepDeadline(waitLock, waitLock, deadline, THREAD_INTERRUPTIBLE);
+    IOLockSleepDeadline(waitLock, waitLock, deadline, THREAD_UNINT);
     IOLockUnlock(waitLock);
 }
 
