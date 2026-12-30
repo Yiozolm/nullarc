@@ -51,6 +51,8 @@ struct PhxBringup {
     bool flushOk=true, healthy=true;
     bool vmHealthy() const { return healthy; }
     bool vmFlushTlb(unsigned) { assert(gpuLock->held); tlbs++; return flushOk; }
+    void gfxOffDisallow() {}
+    void gfxOffAllow() {}
     bool gpuReady() { return true; }
     IOReturn vmUnmap(uint32_t, uint64_t, uint64_t);
     IOReturn vmMap(uint32_t, uint64_t, IOMemoryDescriptor *, uint64_t, uint64_t);

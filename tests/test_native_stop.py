@@ -27,34 +27,53 @@ void IORWLockUnlock(IORWLock *l) {
 }
 unsigned lockFrees=0;
 struct Lock {};
+void IOLockLock(Lock *) {}
+void IOLockUnlock(Lock *) {}
+void IOLockWakeup(Lock *, void *, bool) {}
 void IOLockFree(Lock *) { lockFrees++; }
 unsigned cancelCalls=0, callFrees=0;
 void thread_call_cancel_wait(void *) { cancelCalls++; }
 void thread_call_free(void *) { callFrees++; }
 int gSysctlUp=0;
+int gGfxOffEnable=0;
+volatile int gFenceIrq=0;
+struct PhxBringup;
+PhxBringup *gPhxBringup=nullptr;
 int sysctl__debug_phxbos_flush, sysctl__debug_phxbos_flush_bytes;
-int sysctl__debug_phx_hang_ms, sysctl__debug_phx_hang_kills;
+int sysctl__debug_phx_hang_ms, sysctl__debug_phx_hang_kills, sysctl__debug_phx_hang_ticks;
+int sysctl__debug_phx_gfxoff, sysctl__debug_phx_gfxoff_delay_ms, sysctl__debug_phx_gfxoff_active;
+int sysctl__debug_phx_gfxoff_entries, sysctl__debug_phx_gfxoff_exits, sysctl__debug_phx_cgpg;
+int sysctl__debug_phx_wait_spin_us, sysctl__debug_phx_fence_irq, sysctl__debug_phx_irq_state;
+int sysctl__debug_phx_irq_count, sysctl__debug_phx_irq_wakeups, sysctl__debug_phx_irq_polls;
+int sysctl__debug_phx_irq_overflows, sysctl__debug_phx_irq_last_wptr;
 void sysctl_unregister_oid(int *) {}
 template<class... T> void IOLog(const char *, T...) {}
 struct IOService { unsigned superStops=0; void stop(IOService *) { superStops++; } };
 struct Resource { unsigned releases=0; void release() { releases++; } };
+struct IrqSrc : Resource { void disable() {} };
+struct IrqWorkLoop : Resource { void removeEventSource(IrqSrc *) {} };
 using IOBufferMemoryDescriptor=Resource;
 struct PhxBringup : IOService {
     IORWLock lifecycle; IORWLock *lifecycleLock=&lifecycle;
     bool stopped=false;
     bool isStopped() const { return __atomic_load_n(&stopped,__ATOMIC_ACQUIRE); }
     Lock gpuMutex, smuMutex; Lock *gpuLock=&gpuMutex, *smuLock=&smuMutex;
+    Lock *gfxOffLock=nullptr, *waitLock=nullptr;
+    uint32_t waitGen=0;
+    IrqSrc *irqSrc=nullptr;
+    IrqWorkLoop *irqWorkLoop=nullptr;
     Resource resource;
     Resource *fbAper=&resource, *sysBuf=nullptr, *doorbellMap=&resource;
     Resource *mmio=&resource, *pci=&resource;
     struct Queue { bool ready=false; } gq[2];
     struct VmCtx { Resource *chunk[1]{}; } vm[1];
     struct HwVmid { unsigned ctx=0; } hwv[1];
-    void *hangCall=this;
+    void *hangCall=this, *gfxOffCall=nullptr;
     bool hangStop=false;
     unsigned retains=0, clears=0, pmStops=0;
     void retain() { retains++; }
     void clearRing() { clears++; }
+    void ihDisableLocked() {}
     void PMstop() { pmStops++; }
     bool beginAccess();
     void endAccess();

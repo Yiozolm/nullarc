@@ -16,6 +16,8 @@
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IOPlatformExpert.h>
+#include <IOKit/IOWorkLoop.h>
+#include <IOKit/IOFilterInterruptEventSource.h>
 #include <IOKit/pci/IOPCIDevice.h>
 #include <libkern/OSAtomic.h>
 #include <pexpert/pexpert.h>
@@ -28,7 +30,7 @@
 #include "PhxPendingFences.h"
 #include "PhxRange.h"
 
-#define PHX_KEXT_BUILD 39u
+#define PHX_KEXT_BUILD 40u
 
 // debug.phxbos_flush: how a client's BOs are made coherent around each submission and each completed wait.
 // 2 = clflush every line (the bring-up way), 1 = clflushopt (the same lines, pipelined), 0 = none (the GPU maps system
@@ -66,9 +68,29 @@ static constexpr uint32_t kRegCpDeviceId = 0x1260 + 0x1deb;
 static constexpr uint32_t kRegCpMecDoorbellRangeLower = 0x1260 + 0x1dfc;
 static constexpr uint32_t kRegCpMecDoorbellRangeUpper = 0x1260 + 0x1dfd;
 static constexpr uint32_t kRegCpIntCntlRing0 = 0x1260 + 0x1e0a;
+static constexpr uint32_t kRegCpMe1Pipe0IntCntl = 0x1260 + 0x1e25;
 static constexpr uint32_t kRegSdma0RlcCgcgCtrl = 0x1260 + 0x005c;
 // MMHUB 3.0.1 (segment 1 base 0x1a000): MC MGCG (bit 18) + MC LS (bit 19)
 static constexpr uint32_t kRegMmAtcL2MiscCg = 0x1a000 + 0x06cd;
+// OSSSYS 6.0.1 IH v6.0 registers (segment 0 base 0x10a0, verified against Linux osssys_6_0_0 & Phoenix regtrace)
+static constexpr uint32_t kRegIhRbCntl          = 0x10a0 + 0x0080; // 0x1120
+static constexpr uint32_t kRegIhRbBase          = 0x10a0 + 0x0081; // 0x1121
+static constexpr uint32_t kRegIhRbBaseHi        = 0x10a0 + 0x0082; // 0x1122
+static constexpr uint32_t kRegIhRbRptr          = 0x10a0 + 0x0083; // 0x1123
+static constexpr uint32_t kRegIhRbWptr          = 0x10a0 + 0x0084; // 0x1124
+static constexpr uint32_t kRegIhRbWptrAddrHi    = 0x10a0 + 0x0085; // 0x1125
+static constexpr uint32_t kRegIhRbWptrAddrLo    = 0x10a0 + 0x0086; // 0x1126
+static constexpr uint32_t kRegIhDoorbellRptr    = 0x10a0 + 0x0087; // 0x1127
+static constexpr uint32_t kRegIhCntl            = 0x10a0 + 0x008c; // 0x112c
+static constexpr uint32_t kRegIhIntFloodCntl    = 0x10a0 + 0x00d5; // 0x1175
+static constexpr uint32_t kRegIhStormClientList = 0x10a0 + 0x00da; // 0x117a
+static constexpr uint32_t kRegIhMsiStormCtrl    = 0x10a0 + 0x00f1; // 0x1191
+// VRAM placement for IH v6.0 ring (64 KiB) + WPTR writeback (4 KiB): above PhxAMDFB DCN GART [80M..80M+260K), below 128M TMR
+static constexpr uint64_t kIhRingOff            = 0x05050000ull;
+static constexpr uint32_t kIhRingBytes          = 0x00010000u;     // 64 KiB (RB_SIZE = log2(65536/4) = 14)
+static constexpr uint32_t kIhRingMask           = kIhRingBytes - 1u;
+static constexpr uint64_t kIhWptrOff            = 0x05060000ull;
+static constexpr uint32_t kCpEopIntMask         = 0x84000000u;     // GENERIC0_INT_ENABLE (bit 31) | TIME_STAMP_INT_ENABLE (bit 26)
 
 class PhxBringup;
 static PhxBringup *gPhxBringup = nullptr;
@@ -79,9 +101,17 @@ static SInt64 gGfxOffEntries = 0;
 static SInt64 gGfxOffExits = 0;
 static int gCgPgState = 0;
 static int gWaitSpinUs = 50;
+static volatile int gFenceIrq = 0;
+static int gIrqState = 0;
+static int gIrqLastWptr = 0;
+static SInt64 gIrqCount = 0;
+static SInt64 gIrqWakeups = 0;
+static SInt64 gIrqPolls = 0;
+static SInt64 gIrqOverflows = 0;
 
 static int phx_gfxoff_sysctl SYSCTL_HANDLER_ARGS;
 static int phx_cgpg_sysctl SYSCTL_HANDLER_ARGS;
+static int phx_fence_irq_sysctl SYSCTL_HANDLER_ARGS;
 SYSCTL_PROC(_debug, OID_AUTO, phx_gfxoff, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN,
             NULL, 0, phx_gfxoff_sysctl, "I",
             "1 = enable kernel-managed GC 11.0.1 GFXOFF when GPU queues are idle, 0 = force awake");
@@ -98,6 +128,21 @@ SYSCTL_PROC(_debug, OID_AUTO, phx_cgpg, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKE
             "1 = apply Linux GC 11.0.1 CGCG+CGLS+3D+MGCG+FGCG+RLC_PG_CNTL, 0 = restore defaults");
 SYSCTL_INT(_debug, OID_AUTO, phx_wait_spin_us, CTLFLAG_RW | CTLFLAG_LOCKED, &gWaitSpinUs, 0,
            "short busy-poll threshold (us) in doWaitSeq before sleeping (0..1000)");
+SYSCTL_PROC(_debug, OID_AUTO, phx_fence_irq, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN,
+            NULL, 0, phx_fence_irq_sysctl, "I",
+            "1 = enable IH v6.0 hardware MSI fence interrupts in doWaitSeq (0 = polling fallback)");
+SYSCTL_INT(_debug, OID_AUTO, phx_irq_state, CTLFLAG_RD | CTLFLAG_LOCKED, &gIrqState, 0,
+           "IH v6.0 MSI fence interrupt status (0=off, 1=active, <0=error)");
+SYSCTL_QUAD(_debug, OID_AUTO, phx_irq_count, CTLFLAG_RD | CTLFLAG_LOCKED, &gIrqCount,
+            "total GPU hardware MSI interrupts handled by IH v6.0");
+SYSCTL_QUAD(_debug, OID_AUTO, phx_irq_wakeups, CTLFLAG_RD | CTLFLAG_LOCKED, &gIrqWakeups,
+            "doWaitSeq waits woken early by IH v6.0 MSI interrupt");
+SYSCTL_QUAD(_debug, OID_AUTO, phx_irq_polls, CTLFLAG_RD | CTLFLAG_LOCKED, &gIrqPolls,
+            "doWaitSeq waits that fell back to 2 ms deadline while fence IRQ was active");
+SYSCTL_QUAD(_debug, OID_AUTO, phx_irq_overflows, CTLFLAG_RD | CTLFLAG_LOCKED, &gIrqOverflows,
+            "IH v6.0 ring buffer overflows recovered");
+SYSCTL_INT(_debug, OID_AUTO, phx_irq_last_wptr, CTLFLAG_RD | CTLFLAG_LOCKED, &gIrqLastWptr, 0,
+           "latest IH v6.0 WPTR byte offset observed in ISR");
 static volatile UInt32 gSysctlUp;
 
 // psp_gfx_rb_frame (64 B) — the ring entry the PSP reads. Only 5 fields are set; the rest stay zero
@@ -177,7 +222,9 @@ public:
     IOReturn setPowerState(unsigned long ordinal, IOService *whichDevice) override;
     IOReturn setGfxOffEnabled(bool enable);
     IOReturn setCgPgEnabled(bool enable);
+    IOReturn setFenceIrqEnabled(bool enable);
     void waitSleepUs(uint32_t us);
+    bool waitForFenceIrq(uint64_t target, uint64_t remainingNs, uint64_t &retiredOut);
 
 private:
     static bool isGcRegRange(uint32_t first, uint32_t count);
@@ -283,6 +330,17 @@ private:
     // Kernel-managed GFXOFF & GC 11.0.1 CGCG/CGLS/PG state (lock order: client->lock -> gpuLock -> gfxOffLock -> smuLock)
     IOLock *gfxOffLock{nullptr};
     IOLock *waitLock{nullptr};
+    volatile uint32_t waitGen{0};
+    IOWorkLoop *irqWorkLoop{nullptr};
+    IOFilterInterruptEventSource *irqSrc{nullptr};
+    int msiIndex{-1};
+    uint32_t ihRptr{0};
+    uint32_t ihRbCntlActive{0};
+    bool irqCpSaved{false};
+    uint32_t origMe1Pipe0Int{0};
+    void ihDisableLocked();
+    static bool ihFilter(OSObject *owner, IOFilterInterruptEventSource *src);
+    static void ihAction(OSObject *owner, IOInterruptEventSource *src, int count);
     thread_call_t gfxOffCall{nullptr};
     int32_t gfxOffRef{0};
     bool gfxOffAllowed{false};
@@ -452,6 +510,16 @@ bool PhxBringup::start(IOService *provider) {
     setProperty("phx-debug", debug);
     setProperty("phx-fb-aper-phys", fbAperPhys, 64);
     setProperty("phx-fb-aper-len", fbAperLen, 64);
+    for (int idx = 0; idx < 8; idx++) {
+        int itype = 0;
+        if (pci->getInterruptType(idx, &itype) != kIOReturnSuccess)
+            break;
+        if (itype & kIOInterruptTypePCIMessaged) {
+            msiIndex = idx;
+            break;
+        }
+    }
+    setProperty("phx-msi-index", static_cast<uint64_t>(msiIndex >= 0 ? static_cast<uint32_t>(msiIndex) : 0xFFFFFFFFu), 32);
     {   // the boot console: 2560x1600 on the Firebat (16 MB), 3200x2000 on the Redmi Book Pro 15 2023 (25.6 MB)
         PE_Video v;
         bzero(&v, sizeof(v));
@@ -508,6 +576,29 @@ void PhxBringup::stop(IOService *provider) {
     if (gPhxBringup == this)
         gPhxBringup = nullptr;
     __atomic_store_n(&gGfxOffEnable, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&gFenceIrq, 0, __ATOMIC_RELEASE);
+    if (waitLock) {
+        IOLockLock(waitLock);
+        __atomic_fetch_add(&waitGen, 1u, __ATOMIC_RELEASE);
+        IOLockWakeup(waitLock, waitLock, false);
+        IOLockUnlock(waitLock);
+    }
+    if (gpuLock) {
+        IOLockLock(gpuLock);
+        ihDisableLocked();
+        IOLockUnlock(gpuLock);
+    }
+    if (irqSrc) {
+        irqSrc->disable();
+        if (irqWorkLoop)
+            irqWorkLoop->removeEventSource(irqSrc);
+        irqSrc->release();
+        irqSrc = nullptr;
+    }
+    if (irqWorkLoop) {
+        irqWorkLoop->release();
+        irqWorkLoop = nullptr;
+    }
     if (gfxOffLock) {
         // Serialize with gfxOffIdleWork()/gfxOffAllow() checking isStopped() under gfxOffLock
         // so no thread can re-arm gfxOffCall after thread_call_cancel_wait() below.
@@ -542,6 +633,13 @@ void PhxBringup::stop(IOService *provider) {
         sysctl_unregister_oid(&sysctl__debug_phx_gfxoff_exits);
         sysctl_unregister_oid(&sysctl__debug_phx_cgpg);
         sysctl_unregister_oid(&sysctl__debug_phx_wait_spin_us);
+        sysctl_unregister_oid(&sysctl__debug_phx_fence_irq);
+        sysctl_unregister_oid(&sysctl__debug_phx_irq_state);
+        sysctl_unregister_oid(&sysctl__debug_phx_irq_count);
+        sysctl_unregister_oid(&sysctl__debug_phx_irq_wakeups);
+        sysctl_unregister_oid(&sysctl__debug_phx_irq_polls);
+        sysctl_unregister_oid(&sysctl__debug_phx_irq_overflows);
+        sysctl_unregister_oid(&sysctl__debug_phx_irq_last_wptr);
         gSysctlUp = 0;
     }
     if (quarantine) {
@@ -613,6 +711,10 @@ IOReturn PhxBringup::setPowerState(unsigned long ordinal, IOService *whichDevice
                     thread_call_cancel(hangCall);
                     hangArmed = false;
                 }
+                if (__atomic_load_n(&gFenceIrq, __ATOMIC_ACQUIRE)) {
+                    __atomic_store_n(&gFenceIrq, 0, __ATOMIC_RELEASE);
+                    ihDisableLocked();
+                }
                 IOLockUnlock(gpuLock);
             } else {
                 isSleeping = true;
@@ -678,6 +780,13 @@ void PhxBringup::gfxOffDisallow() {
             gfxOffAllowed = false;
             gGfxOffActive = 0;
             OSAddAtomic64(1, &gGfxOffExits);
+            if (__atomic_load_n(&gFenceIrq, __ATOMIC_ACQUIRE) && mmio) {
+                if ((rreg(kRegCpIntCntlRing0) & kCpEopIntMask) != kCpEopIntMask) {
+                    wreg(kRegCpIntCntl, rreg(kRegCpIntCntl) | kCpEopIntMask);
+                    wreg(kRegCpIntCntlRing0, rreg(kRegCpIntCntlRing0) | kCpEopIntMask);
+                    wreg(kRegCpMe1Pipe0IntCntl, rreg(kRegCpMe1Pipe0IntCntl) | kCpEopIntMask);
+                }
+            }
         } else {
             IOLog("PhxBringup: DisallowGfxOff failed after retry (r=0x%x resp=0x%x); keeping gfxOffAllowed=true\n",
                   static_cast<unsigned>(r), resp);
@@ -819,8 +928,9 @@ IOReturn PhxBringup::setCgPgEnabled(bool enable) {
         wreg(kRegRlcCgcgCglsCtrl, origCgcg);
         wreg(kRegRlcCgcgCglsCtrl3d, origCgcg3d);
         wreg(kRegCpRbWptrPollCntl, origWptrPoll);
-        wreg(kRegCpIntCntl, origCpInt);
-        wreg(kRegCpIntCntlRing0, origCpIntRing0);
+        const uint32_t eopKeep = __atomic_load_n(&gFenceIrq, __ATOMIC_ACQUIRE) ? kCpEopIntMask : 0u;
+        wreg(kRegCpIntCntl, origCpInt | eopKeep);
+        wreg(kRegCpIntCntlRing0, origCpIntRing0 | eopKeep);
         wreg(kRegCpMecDoorbellRangeLower, origMecDbLow);
         wreg(kRegCpMecDoorbellRangeUpper, origMecDbHigh);
         wreg(kRegCpDeviceId, origCpDevId);
@@ -871,6 +981,240 @@ void PhxBringup::waitSleepUs(uint32_t us) {
     IOLockLock(waitLock);
     IOLockSleepDeadline(waitLock, waitLock, deadline, THREAD_UNINT);
     IOLockUnlock(waitLock);
+}
+
+bool PhxBringup::ihFilter(OSObject *owner, IOFilterInterruptEventSource *) {
+    PhxBringup *me = static_cast<PhxBringup *>(owner);
+    if (!me || me->isStopped() || !__atomic_load_n(&gFenceIrq, __ATOMIC_ACQUIRE) || !me->fbAper || !me->mmio)
+        return false;
+    bool overflow = false;
+    uint32_t wptr = *reinterpret_cast<const volatile uint32_t *>(me->fbAper->getVirtualAddress() + kIhWptrOff);
+    if (wptr & 0x80000000u) {
+        overflow = true;
+        wptr = me->rreg(kRegIhRbWptr);
+        const uint32_t cntl = me->rreg(kRegIhRbCntl);
+        me->wreg(kRegIhRbCntl, cntl | 0x80000000u);
+        me->wreg(kRegIhRbCntl, cntl & ~0x80000000u);
+        OSAddAtomic64(1, &gIrqOverflows);
+    }
+    const uint32_t oldRptr = me->ihRptr;
+    uint32_t wp = wptr & kIhRingMask;
+    if (wp == oldRptr) {
+        // Guard against PCIe MSI overtaking VRAM writeback: read MMIO WPTR directly once
+        uint32_t mmWptr = me->rreg(kRegIhRbWptr);
+        if (mmWptr & 0x80000000u) {
+            overflow = true;
+            const uint32_t cntl = me->rreg(kRegIhRbCntl);
+            me->wreg(kRegIhRbCntl, cntl | 0x80000000u);
+            me->wreg(kRegIhRbCntl, cntl & ~0x80000000u);
+            OSAddAtomic64(1, &gIrqOverflows);
+        }
+        wp = mmWptr & kIhRingMask;
+    }
+    me->ihRptr = wp;
+    // RPTR_REARM=1 in IH_RB_CNTL: writing IH_RB_RPTR both consumes all IVs and re-arms MSI
+    me->wreg(kRegIhRbRptr, wp);
+    gIrqLastWptr = static_cast<int>(wp);
+    OSAddAtomic64(1, &gIrqCount);
+    return (wp != oldRptr) || overflow;
+}
+
+void PhxBringup::ihAction(OSObject *owner, IOInterruptEventSource *, int) {
+    PhxBringup *me = static_cast<PhxBringup *>(owner);
+    if (!me || me->isStopped() || !me->waitLock)
+        return;
+    IOLockLock(me->waitLock);
+    __atomic_fetch_add(&me->waitGen, 1u, __ATOMIC_RELEASE);
+    IOLockWakeup(me->waitLock, me->waitLock, false);
+    IOLockUnlock(me->waitLock);
+}
+
+void PhxBringup::ihDisableLocked() {
+    if (irqSrc)
+        irqSrc->disable();
+    if (mmio) {
+        if (gpuReady() && !isSleeping) {
+            rlcEnterSafeMode();
+            wreg(kRegCpIntCntl, rreg(kRegCpIntCntl) & ~kCpEopIntMask);
+            wreg(kRegCpIntCntlRing0, rreg(kRegCpIntCntlRing0) & ~kCpEopIntMask);
+            if (irqCpSaved)
+                wreg(kRegCpMe1Pipe0IntCntl, origMe1Pipe0Int);
+            else
+                wreg(kRegCpMe1Pipe0IntCntl, rreg(kRegCpMe1Pipe0IntCntl) & ~kCpEopIntMask);
+            rlcExitSafeMode();
+        }
+        wreg(kRegIhRbCntl, rreg(kRegIhRbCntl) & ~0x00020001u); // ENABLE_INTR=0, RB_ENABLE=0
+    }
+    ihRbCntlActive = 0;
+    gIrqState = 0;
+}
+
+IOReturn PhxBringup::setFenceIrqEnabled(bool enable) {
+    if (!mmio || !fbAper || !gpuLock || !waitLock || !gpuReady()) {
+        gIrqState = -1;
+        return kIOReturnNotReady;
+    }
+    if (!enable) {
+        __atomic_store_n(&gFenceIrq, 0, __ATOMIC_RELEASE);
+        IOLockLock(waitLock);
+        __atomic_fetch_add(&waitGen, 1u, __ATOMIC_RELEASE);
+        IOLockWakeup(waitLock, waitLock, false);
+        IOLockUnlock(waitLock);
+        gfxOffDisallow();
+        IOLockLock(gpuLock);
+        ihDisableLocked();
+        IOLockUnlock(gpuLock);
+        gfxOffAllow();
+        IOLog("PhxBringup: IH v6.0 MSI fence interrupts disabled\n");
+        return kIOReturnSuccess;
+    }
+    if (msiIndex < 0) {
+        gIrqState = -2;
+        return kIOReturnUnsupported;
+    }
+    if (!fbMcBase || fbSize < kIhWptrOff + 4096ull || fbAperLen < kIhWptrOff + 4096ull ||
+        mmio->getLength() < 0x3100u * 4u) {
+        gIrqState = -4;
+        return kIOReturnNoSpace;
+    }
+    gfxOffDisallow();
+    IOLockLock(gpuLock);
+    if (__atomic_load_n(&gFenceIrq, __ATOMIC_ACQUIRE)) {
+        IOLockUnlock(gpuLock);
+        gfxOffAllow();
+        return kIOReturnSuccess;
+    }
+    if (!irqWorkLoop) {
+        irqWorkLoop = IOWorkLoop::workLoop();
+        if (!irqWorkLoop) {
+            gIrqState = -3;
+            IOLockUnlock(gpuLock);
+            gfxOffAllow();
+            return kIOReturnNoMemory;
+        }
+    }
+    if (!irqSrc) {
+        irqSrc = IOFilterInterruptEventSource::filterInterruptEventSource(this, ihAction, ihFilter, pci, msiIndex);
+        if (!irqSrc || irqWorkLoop->addEventSource(irqSrc) != kIOReturnSuccess) {
+            if (irqSrc) {
+                irqSrc->release();
+                irqSrc = nullptr;
+            }
+            gIrqState = -3;
+            IOLockUnlock(gpuLock);
+            gfxOffAllow();
+            return kIOReturnError;
+        }
+        irqSrc->disable();
+    }
+
+    // Zero 64 KiB IH ring + 4 KiB WPTR writeback in VRAM via BAR0 and flush to DRAM
+    volatile uint32_t *rb = reinterpret_cast<volatile uint32_t *>(fbAper->getVirtualAddress() + kIhRingOff);
+    for (uint32_t i = 0; i < kIhRingBytes / 4u; i++)
+        rb[i] = 0u;
+    volatile uint32_t *wb = reinterpret_cast<volatile uint32_t *>(fbAper->getVirtualAddress() + kIhWptrOff);
+    for (uint32_t i = 0; i < 16u; i++)
+        wb[i] = 0u;
+    __asm__ __volatile__("sfence" ::: "memory");
+    (void)rb[0];
+    hdpFlush();
+    ihRptr = 0u;
+
+    // Exact Linux ih_v6_0_irq_init + Phoenix regtrace L5431..L5462 (MC_SPACE=4 VRAM MC, direct MMIO RPTR)
+    wreg(kRegIhRbCntl, rreg(kRegIhRbCntl) & ~0x00020001u); // disable RB + INTR first
+    wreg(kRegIhRbRptr, 0u);
+    wreg(kRegIhRbWptr, 0u);
+
+    const uint64_t rbMc = fbMcBase + kIhRingOff;
+    const uint64_t wbMc = fbMcBase + kIhWptrOff;
+    wreg(kRegIhRbBase, static_cast<uint32_t>(rbMc >> 8));
+    wreg(kRegIhRbBaseHi, static_cast<uint32_t>((rbMc >> 40) & 0xFFu));
+
+    // MC_SPACE=4 | RPTR_REARM=1 | MC_SNOOP=1 | WPTR_OVERFLOW_ENABLE=1 | WPTR_WRITEBACK_ENABLE=1 | RB_SIZE=14 (64 KiB)
+    const uint32_t cntl = (4u << 28) | (1u << 21) | (1u << 20) | (1u << 16) | (1u << 8) | (14u << 1);
+    wreg(kRegIhRbCntl, cntl | 0x80000000u); // WPTR_OVERFLOW_CLEAR=1
+    wreg(kRegIhRbWptrAddrLo, static_cast<uint32_t>(wbMc & 0xFFFFFFFFu));
+    wreg(kRegIhRbWptrAddrHi, static_cast<uint32_t>((wbMc >> 32) & 0xFFFFu));
+    wreg(kRegIhRbWptr, 0u);
+    wreg(kRegIhRbRptr, 0u);
+    wreg(kRegIhDoorbellRptr, 0u); // ENABLE=0: use direct MMIO IH_RB_RPTR
+    wreg(kRegIhStormClientList, rreg(kRegIhStormClientList) | (1u << 18));
+    wreg(kRegIhIntFloodCntl, rreg(kRegIhIntFloodCntl) | (1u << 3));
+    wreg(kRegIhMsiStormCtrl, (rreg(kRegIhMsiStormCtrl) & ~0x7u) | 3u);
+    wreg(kRegIhCntl, 0u);
+
+    // ih_v6_0_toggle_ring_interrupts(true): RB_ENABLE -> CLEAR overflow -> ENABLE_INTR
+    wreg(kRegIhRbCntl, cntl | 0x1u);
+    wreg(kRegIhRbCntl, cntl | 0x1u | 0x80000000u);
+    ihRbCntlActive = cntl | 0x00020001u;
+    wreg(kRegIhRbCntl, ihRbCntlActive);
+
+    // Enable GFX ME0 pipe0 + Compute ME1 pipe0 EOP fence interrupts
+    rlcEnterSafeMode();
+    if (!irqCpSaved) {
+        origMe1Pipe0Int = rreg(kRegCpMe1Pipe0IntCntl);
+        irqCpSaved = true;
+    }
+    wreg(kRegCpIntCntl, rreg(kRegCpIntCntl) | kCpEopIntMask);
+    wreg(kRegCpIntCntlRing0, rreg(kRegCpIntCntlRing0) | kCpEopIntMask);
+    wreg(kRegCpMe1Pipe0IntCntl, rreg(kRegCpMe1Pipe0IntCntl) | kCpEopIntMask);
+    rlcExitSafeMode();
+
+    __atomic_store_n(&gFenceIrq, 1, __ATOMIC_RELEASE);
+    gIrqState = 1;
+    irqSrc->enable();
+    IOLockUnlock(gpuLock);
+    gfxOffAllow();
+    IOLog("PhxBringup: IH v6.0 MSI fence interrupts enabled (msi=%d rbMc=0x%llx wbMc=0x%llx cntl=0x%08x)\n",
+          msiIndex, static_cast<unsigned long long>(rbMc), static_cast<unsigned long long>(wbMc), ihRbCntlActive);
+    return kIOReturnSuccess;
+}
+
+bool PhxBringup::waitForFenceIrq(uint64_t target, uint64_t remainingNs, uint64_t &retiredOut) {
+    if (!waitLock || !__atomic_load_n(&gFenceIrq, __ATOMIC_ACQUIRE))
+        return false;
+    // Generation-counter protocol keeps waitLock a pure leaf lock (zero lock-order inversion, zero lost wakeup).
+    const uint32_t gen = __atomic_load_n(&waitGen, __ATOMIC_ACQUIRE);
+    retiredOut = gpuRetired();
+    if (retiredOut >= target)
+        return true;
+    uint64_t sliceUs = remainingNs / 1000ull;
+    if (sliceUs == 0)
+        sliceUs = 1u;
+    else if (sliceUs > 2000u)
+        sliceUs = 2000u; // 2 ms safety cap so a missed MSI can never hang a wait
+    uint64_t deadline = 0;
+    clock_interval_to_deadline(static_cast<uint32_t>(sliceUs), kMicrosecondScale, &deadline);
+    IOLockLock(waitLock);
+    int wr = THREAD_AWAKENED;
+    if (__atomic_load_n(&waitGen, __ATOMIC_ACQUIRE) == gen)
+        wr = IOLockSleepDeadline(waitLock, waitLock, deadline, THREAD_UNINT);
+    IOLockUnlock(waitLock);
+    if (wr == THREAD_AWAKENED)
+        OSAddAtomic64(1, &gIrqWakeups);
+    else
+        OSAddAtomic64(1, &gIrqPolls);
+    retiredOut = gpuRetired();
+    return true;
+}
+
+static int phx_fence_irq_sysctl SYSCTL_HANDLER_ARGS {
+    int v = __atomic_load_n(&gFenceIrq, __ATOMIC_ACQUIRE);
+    int err = sysctl_handle_int(oidp, &v, 0, req);
+    if (err || !req->newptr)
+        return err;
+    if (v != 0 && v != 1)
+        return EINVAL;
+    PhxBringup *me = gPhxBringup;
+    if (!me || !me->beginAccess())
+        return ENXIO;
+    const IOReturn r = me->setFenceIrqEnabled(v != 0);
+    me->endAccess();
+    if (r == kIOReturnSuccess)
+        return 0;
+    if (r == kIOReturnUnsupported)
+        return ENOTSUP;
+    return EIO;
 }
 
 static int phx_gfxoff_sysctl SYSCTL_HANDLER_ARGS {
@@ -1434,7 +1778,8 @@ IOReturn PhxBringup::gpuSubmit(uint32_t handle, bool gfx, const uint64_t *ibVa, 
     const uint64_t fenceMc = fbMcBase + q.fenceOff;
     ringPut(q, k++, 0xC0064900);                                   // RELEASE_MEM, as gfx_v11_0_ring_emit_fence
     ringPut(q, k++, 0x06603514);                                   // GCR SEQ|GL2_WB|GLM_INV|GLM_WB, CP 3, CACHE_FLUSH_AND_INV_TS, idx 5
-    ringPut(q, k++, 0x40000000);                                   // DATA_SEL 2 (64-bit), no interrupt
+    // DATA_SEL 2 (64-bit); INT_SEL 2 (interrupt after write confirmed) when IH v6.0 fence IRQ is active
+    ringPut(q, k++, __atomic_load_n(&gFenceIrq, __ATOMIC_ACQUIRE) ? 0x42000000u : 0x40000000u);
     ringPut(q, k++, static_cast<uint32_t>(fenceMc));
     ringPut(q, k++, static_cast<uint32_t>(fenceMc >> 32));
     ringPut(q, k++, static_cast<uint32_t>(seq));
@@ -1903,6 +2248,13 @@ IOReturn PhxBringup::newUserClient(task_t owningTask, void *securityID, UInt32 t
         sysctl_register_oid(&sysctl__debug_phx_gfxoff_exits);
         sysctl_register_oid(&sysctl__debug_phx_cgpg);
         sysctl_register_oid(&sysctl__debug_phx_wait_spin_us);
+        sysctl_register_oid(&sysctl__debug_phx_fence_irq);
+        sysctl_register_oid(&sysctl__debug_phx_irq_state);
+        sysctl_register_oid(&sysctl__debug_phx_irq_count);
+        sysctl_register_oid(&sysctl__debug_phx_irq_wakeups);
+        sysctl_register_oid(&sysctl__debug_phx_irq_polls);
+        sysctl_register_oid(&sysctl__debug_phx_irq_overflows);
+        sysctl_register_oid(&sysctl__debug_phx_irq_last_wptr);
     }
     if (type != PHXN_UC_TYPE)
         return kIOReturnBadArgument;
@@ -2907,15 +3259,23 @@ IOReturn IOAccelPhxNativeClient::doWaitSeq(IOExternalMethodArguments *a) {
                 break;
             if (elapsedNs < spinNs) {
                 IODelay(10);
+                retired = owner->gpuRetired();
+            } else if (__atomic_load_n(&gFenceIrq, __ATOMIC_ACQUIRE)) {
+                if (!owner->waitForFenceIrq(target, timeout - elapsedNs, retired)) {
+                    owner->waitSleepUs(150);
+                    retired = owner->gpuRetired();
+                }
             } else if (elapsedNs < 2000000ull) {
                 // Microsecond-deadline sleep lets the CPU core enter C1/CC6 immediately instead of spinning
                 owner->waitSleepUs(150);
+                retired = owner->gpuRetired();
             } else if (elapsedNs < 10000000ull) {
                 owner->waitSleepUs(500);
+                retired = owner->gpuRetired();
             } else {
                 IOSleep(1);
+                retired = owner->gpuRetired();
             }
-            retired = owner->gpuRetired();
         }
         if (retired >= target) {
             // drop CPU cache lines so the CPU sees what the GPU wrote; under the lock, as another thread of the same

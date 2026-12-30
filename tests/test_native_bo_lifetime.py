@@ -112,6 +112,7 @@ struct PhxBringup {
         contexts++; return true;
     }
     void releaseSession() { sessions++; }
+    void armHangLocked() {}
     void deferClient(IOAccelPhxNativeClient *);
     void reapClients();
 };
@@ -197,6 +198,8 @@ struct PhxBringup {
     unsigned tlb=0;
     uint64_t gpuRetiredLocked() const { assert(gpuLock->held); return retired; }
     VmCtx *vmCtx(uint32_t handle) { return handle==1 && vm[0].busy ? vm : nullptr; }
+    void gfxOffDisallow() {}
+    void gfxOffAllow() {}
     bool vmFlushTlb(uint32_t) { assert(gpuLock->held); tlb++; return true; }
     bool vmidFree(uint32_t, uint64_t);
 };

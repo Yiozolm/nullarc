@@ -33,6 +33,7 @@ void IODelay(unsigned) {}
 void bcopy(const void *s,void *d,size_t n) { std::memmove(d,s,n); }
 template<class... T> void IOLog(const char *,T...) {}
 unsigned allocations=0; bool failAllocation=false;
+volatile int gFenceIrq=0;
 void *IOMallocZero(size_t n) { if(failAllocation)return nullptr; allocations++; return std::calloc(1,n); }
 void IOFree(void *p,size_t) { assert(allocations); allocations--; std::free(p); }
 class IOMemoryDescriptor { public: unsigned refs=1; void retain(){refs++;} void release(){refs--;} };
@@ -59,6 +60,9 @@ struct PhxBringup {
     bool vmFlushTlb(unsigned){if(!flushOk)fault=true;return flushOk;}
     void ringPut(GpuQueue &,unsigned,uint32_t){packetWrites++;}
     void hdpFlush(){}
+    void gfxOffDisallow(){}
+    void gfxOffAllow(){}
+    void armHangLocked(){}
     uint32_t vmBind(uint32_t);
     IOReturn gpuSubmit(uint32_t,bool,const uint64_t *,const uint32_t *,uint32_t,uint64_t *);
 };

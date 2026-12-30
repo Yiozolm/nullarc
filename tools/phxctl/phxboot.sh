@@ -53,15 +53,21 @@ ioreg -l | grep -q '"phx-build"' || { [ $M2 = 1 ] && m2_fail "PhxBringup not loa
 echo "PhxAMDFB on the panel: $M2"
 touch "$MARK"; sync
 apps_only
-UP=$(MC=1 CS=1 ADOPT=1 GFX=1 AG=1 bash $G/full.sh kiqsched)
+UP=$(MC=1 CS=1 ADOPT=1 GFX=1 AG=1 bash $G/full.sh kiqsched); FULL_RC=$?
 grep -E "^compute:|^gfx:|adopt|^bringup5 failed" <<<"$UP"
-if grep -q "^bringup5 failed" <<<"$UP" || ! grep -q "adopt gfx queue -> kr 0x0" <<<"$UP"; then
+if grep -q "^bringup5 failed" <<<"$UP" || { [ "$FULL_RC" -ne 0 ] && ! grep -q "adopt gfx queue -> kr 0x0" <<<"$UP"; }; then
     gpu_fail "GPU bring-up failed"
 fi
 $G/phxctl/mesboot claim || gpu_fail "accelerator claim failed"
 # no BO cache flushing per submit/wait (the GPU maps system memory snooped): 41 fps window drag instead of 13, and no
 # artifacts seen (2026-10-20)
 sysctl -w debug.phxbos_flush=0 >/dev/null 2>&1
+# OSSSYS 6.0.1 IH v6.0 hardware MSI fence interrupts (kill switch: touch /Users/Shared/gpu/phxboot-no-irq)
+if [ ! -e "$G/phxboot-no-irq" ]; then
+    sysctl -w debug.phx_fence_irq=1 >/dev/null 2>&1 && \
+        echo "IH v6.0 MSI fence interrupts active (kill switch: $G/phxboot-no-irq)" || \
+        echo "WARN: debug.phx_fence_irq=1 failed, staying on poll wait"
+fi
 for i in $(seq 1 20); do ioreg -rc NMXAccel -d0 | grep -q NMXAccel && break; sleep 1; done
 if ! ioreg -rc NMXAccel -d0 | grep -q NMXAccel; then
     gpu_fail "NMXAccel did not start"
