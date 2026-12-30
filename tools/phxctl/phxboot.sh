@@ -53,7 +53,11 @@ ioreg -l | grep -q '"phx-build"' || { [ $M2 = 1 ] && m2_fail "PhxBringup not loa
 echo "PhxAMDFB on the panel: $M2"
 touch "$MARK"; sync
 apps_only
-(set -o pipefail; MC=1 CS=1 ADOPT=1 GFX=1 AG=1 bash $G/full.sh kiqsched | grep -E "^compute:|^gfx:|adopt") || gpu_fail "GPU bring-up failed"
+UP=$(MC=1 CS=1 ADOPT=1 GFX=1 AG=1 bash $G/full.sh kiqsched)
+grep -E "^compute:|^gfx:|adopt|^bringup5 failed" <<<"$UP"
+if grep -q "^bringup5 failed" <<<"$UP" || ! grep -q "adopt gfx queue -> kr 0x0" <<<"$UP"; then
+    gpu_fail "GPU bring-up failed"
+fi
 $G/phxctl/mesboot claim || gpu_fail "accelerator claim failed"
 # no BO cache flushing per submit/wait (the GPU maps system memory snooped): 41 fps window drag instead of 13, and no
 # artifacts seen (2026-10-20)
