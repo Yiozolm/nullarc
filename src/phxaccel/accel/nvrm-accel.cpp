@@ -1067,6 +1067,8 @@ static SInt64 gIopReadUs, gIopCopyUs, gIopCopyUsMax, gIopCopyUsSum;
 // The present cadence against the panel's (PhxFB's VBL tick, phxfb.cpp): gaps between copied frames of about one
 // refresh, two, three, or more (idle), and the summed delay from the last tick to each present.
 extern uint64_t gPhxVblLastAbs, gPhxFrameAbs;
+extern void phxDrrNotifyPresent();
+extern void phxVblNotifyPresent();
 static uint64_t gIopLastAbs;
 static SInt64 gCntIopGap[4], gIopPhaseUsSum;
 static int gIopSse = 0;   // debug.nvaccel_iop_sse
@@ -1139,12 +1141,13 @@ static void nvIopRowSSE(const void *src, void *dst, unsigned long bytes, bool l1
 // accelerator re-checks on each VBL interrupt while a transaction is pending; past two refreshes the frame completes
 // regardless (debug.nvaccel_iop_vsync, 0 = complete at once).
 extern volatile uint64_t gPhxVblSeq;
+extern volatile int gPhxBacklightDark;
 static int gIopVsync = 1;   // phxboot turns it on once the panel is armed
 static SInt64 gCntIopVsyncWaits, gCntIopVsyncLate;
 bool NVDisplayPipe::isTransactionComplete(IOAccelDisplayPipeTransaction2 *)
 {
     if (gNvIop == 0 || nvAccelIopAsyncBusy(this)) return false;
-    if (!gIopVsync || !gPhxFrameAbs || !fIopVblSeq) return true;
+    if (!gIopVsync || !gPhxFrameAbs || !fIopVblSeq || __atomic_load_n(&gPhxBacklightDark, __ATOMIC_ACQUIRE)) { fIopVblSeq = 0; return true; }
     if (__atomic_load_n(&gPhxVblSeq, __ATOMIC_ACQUIRE) != fIopVblSeq) { fIopVblSeq = 0; return true; }
     if (mach_absolute_time() - gIopLastAbs > 2 * gPhxFrameAbs) { OSAddAtomic64(1, &gCntIopVsyncLate); fIopVblSeq = 0; return true; }
     OSAddAtomic64(1, &gCntIopVsyncWaits);
@@ -1168,6 +1171,7 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
     IOSurface *s  = txn->getPlaneIOSurface(0, 0);
     OSObject  *ro = txn->getPlaneResource(0, 0);
     if (!s && !ro) { OSAddAtomic64(1, &gCntIopEmpty); return kIOReturnSuccess; }
+    phxDrrNotifyPresent();
 
     const volatile unsigned int *src = nullptr; unsigned w = 0, h = 0, pitch = 0; bool fromRes = false, l10r = false;
     NVResource *res = OSDynamicCast(NVResource, ro);
@@ -1292,6 +1296,7 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
     if (sse) nvIopSSEEnd(xmmSave);
     __asm__ __volatile__("sfence" ::: "memory");   // the frame is in DRAM before the transaction completes
     fIopVblSeq = __atomic_load_n(&gPhxVblSeq, __ATOMIC_ACQUIRE);
+    if (gIopVsync) phxVblNotifyPresent();
     {
         uint64_t ns; absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
         const SInt64 us = (SInt64)(ns / 1000);

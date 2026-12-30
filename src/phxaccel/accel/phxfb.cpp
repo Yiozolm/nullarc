@@ -43,23 +43,83 @@ SYSCTL_INT(_debug, OID_AUTO, phxfb_alias, CTLFLAG_RW | CTLFLAG_LOCKED, &gAlias, 
 // 50 us remain (debug.phxfb_vbl_staged, 0 = one plain deadline). The lateness of each tick is summed for the
 // measurements, and nvrm-accel.cpp times its presents against the last tick (gPhxVblLastAbs, gPhxFrameAbs).
 static int gVblStaged = 1;
-static SInt64 gVblN, gVblLateUsSum, gVblLateUsMax;
+static int gVblIdleCoalesce = 1;
+static int gVblOnDemand = 1;
+static int gVblEnMask = 0;
+static SInt64 gVblN, gVblLateUsSum, gVblLateUsMax, gVblStops, gVblKicks;
 uint64_t gPhxVblLastAbs, gPhxFrameAbs;
 volatile uint64_t gPhxVblSeq;   // ticks so far, counted before the handlers run: the display pipe completes on the next one
+volatile int32_t gPhxVsyncPending = 0;
+volatile int gPhxBacklightDark = 0;
+volatile uint64_t gPhxLastPresentAbs = 0;
+static int gDrrEnable = 0;
+static int gDrrMinHz = 48;
+static int gDrrMaxHz = 120;
+static int gDrrCurHz = 48;
+static int gDrrIdleMs = 200;
+static int gDrrBoostHz = 0;
+static int gDrrDcnPg = 0;
+static volatile int gDrrInIdle = 0;
+static SInt64 gDrrTransitions = 0;
+
+static int phxfb_vbl_ondemand_sysctl SYSCTL_HANDLER_ARGS;
+static int phxfb_drr_sysctl SYSCTL_HANDLER_ARGS;
+static int phxfb_boost_hz_sysctl SYSCTL_HANDLER_ARGS;
+static int phxfb_drr_recal_sysctl SYSCTL_HANDLER_ARGS;
+static int phxfb_dcn_pg_sysctl SYSCTL_HANDLER_ARGS;
+
 SYSCTL_INT(_debug, OID_AUTO, phxfb_vbl_staged, CTLFLAG_RW | CTLFLAG_LOCKED, &gVblStaged, 0,
            "1 = the VBL tick is armed early and re-armed until its deadline (little coalescing slop), 0 = one plain deadline");
+SYSCTL_INT(_debug, OID_AUTO, phxfb_vbl_idle_coalesce, CTLFLAG_RW | CTLFLAG_LOCKED, &gVblIdleCoalesce, 0,
+           "1 = automatically skip staged VBL early wakeups when no frame was presented recently");
+SYSCTL_PROC(_debug, OID_AUTO, phxfb_vbl_ondemand, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN,
+            NULL, 0, phxfb_vbl_ondemand_sysctl, "I",
+            "1 = stop VBL timer when all VBL interrupt slots are disabled (0 Hz static idle), 0 = always tick");
+SYSCTL_INT(_debug, OID_AUTO, phxfb_vbl_en_mask, CTLFLAG_RD | CTLFLAG_LOCKED, &gVblEnMask, 0,
+           "bitmask of currently enabled VBL interrupt slots");
 SYSCTL_QUAD(_debug, OID_AUTO, phxfb_vbl_n, CTLFLAG_RD | CTLFLAG_LOCKED, &gVblN, "VBL ticks fired");
+SYSCTL_QUAD(_debug, OID_AUTO, phxfb_vbl_stops, CTLFLAG_RD | CTLFLAG_LOCKED, &gVblStops, "VBL timer stops into 0 Hz static idle");
+SYSCTL_QUAD(_debug, OID_AUTO, phxfb_vbl_kicks, CTLFLAG_RD | CTLFLAG_LOCKED, &gVblKicks, "VBL timer re-arms from idle or slow wait");
 SYSCTL_QUAD(_debug, OID_AUTO, phxfb_vbl_late_us_sum, CTLFLAG_RW | CTLFLAG_LOCKED, &gVblLateUsSum, "microseconds the VBL ticks fired past their deadlines, summed");
 SYSCTL_QUAD(_debug, OID_AUTO, phxfb_vbl_late_us_max, CTLFLAG_RW | CTLFLAG_LOCKED, &gVblLateUsMax, "the latest VBL tick, microseconds past its deadline (writable: 0 restarts it)");
+SYSCTL_PROC(_debug, OID_AUTO, phxfb_drr, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN,
+            NULL, 0, phxfb_drr_sysctl, "I",
+            "1 = enable kernel ProMotion/VRR dynamic refresh rate (OTG_V_TOTAL), 0 = fixed base refresh");
+SYSCTL_INT(_debug, OID_AUTO, phxfb_drr_min_hz, CTLFLAG_RW | CTLFLAG_LOCKED, &gDrrMinHz, 0,
+           "minimum idle refresh rate in Hz when DRR is active (30..120, default 48)");
+SYSCTL_INT(_debug, OID_AUTO, phxfb_drr_max_hz, CTLFLAG_RW | CTLFLAG_LOCKED, &gDrrMaxHz, 0,
+           "maximum active refresh rate in Hz when DRR is active (48..120)");
+SYSCTL_INT(_debug, OID_AUTO, phxfb_drr_cur_hz, CTLFLAG_RD | CTLFLAG_LOCKED, &gDrrCurHz, 0,
+           "current hardware refresh rate in Hz");
+SYSCTL_INT(_debug, OID_AUTO, phxfb_drr_idle_ms, CTLFLAG_RW | CTLFLAG_LOCKED, &gDrrIdleMs, 0,
+           "ms without frame present before DRR drops to min_hz (50..5000)");
+SYSCTL_QUAD(_debug, OID_AUTO, phxfb_drr_transitions, CTLFLAG_RD | CTLFLAG_LOCKED, &gDrrTransitions,
+            "count of DRR refresh-rate transitions");
+SYSCTL_PROC(_debug, OID_AUTO, phxfb_boost_hz, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN,
+            NULL, 0, phxfb_boost_hz_sysctl, "I",
+            "single-pipe uncompressed base refresh rate in Hz (48..85, 0 = restore boot GOP timing)");
+SYSCTL_PROC(_debug, OID_AUTO, phxfb_drr_recalibrate, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN,
+            NULL, 0, phxfb_drr_recal_sysctl, "I",
+            "write 1 = re-measure live OTG0 base refresh/VTotal (e.g. after 120 Hz DSC+ODM activation)");
+SYSCTL_PROC(_debug, OID_AUTO, phxfb_dcn_pg, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN,
+            NULL, 0, phxfb_dcn_pg_sysctl, "I",
+            "1 = power-gate unused DCN 3.1.4 planes/DSC blocks (DC_IP_REQUEST_CNTL + DOMAIN_POWER_GATE), 0 = power on");
 int phxSpawnHdmi(int enable);
 static int phxfb_hdmi_sysctl SYSCTL_HANDLER_ARGS;
 SYSCTL_PROC(_debug, OID_AUTO, phxfb_hdmi, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN,
             NULL, 0, phxfb_hdmi_sysctl, "I",
             "1 = spawn PhxHDMIHead (external 1080p60 HDMI head), 0 = terminate it");
 
-static struct sysctl_oid *const kFbOids[] = { &sysctl__debug_phxfb_alias, &sysctl__debug_phxfb_vbl_staged, &sysctl__debug_phxfb_vbl_n,
+static struct sysctl_oid *const kFbOids[] = { &sysctl__debug_phxfb_alias, &sysctl__debug_phxfb_vbl_staged,
+                                              &sysctl__debug_phxfb_vbl_idle_coalesce, &sysctl__debug_phxfb_vbl_ondemand,
+                                              &sysctl__debug_phxfb_vbl_en_mask, &sysctl__debug_phxfb_vbl_n,
+                                              &sysctl__debug_phxfb_vbl_stops, &sysctl__debug_phxfb_vbl_kicks,
                                               &sysctl__debug_phxfb_vbl_late_us_sum, &sysctl__debug_phxfb_vbl_late_us_max,
-                                              &sysctl__debug_phxfb_hdmi };
+                                              &sysctl__debug_phxfb_drr, &sysctl__debug_phxfb_drr_min_hz,
+                                              &sysctl__debug_phxfb_drr_max_hz, &sysctl__debug_phxfb_drr_cur_hz,
+                                              &sysctl__debug_phxfb_drr_idle_ms, &sysctl__debug_phxfb_drr_transitions,
+                                              &sysctl__debug_phxfb_boost_hz, &sysctl__debug_phxfb_drr_recalibrate,
+                                              &sysctl__debug_phxfb_dcn_pg, &sysctl__debug_phxfb_hdmi };
 
 // The panel's backlight is the display block's PWM (DCN 3.1.4 PWRSEQ0, segment 2 base 0x34c0): ACPI's _BCM only asks the
 // GPU driver through ATIF (AFN7), and the firmware leaves the PWM on at full duty (period 4000, 12 bits). It is set as
@@ -95,10 +155,12 @@ private:
     IOService *fBacklight = nullptr;   // the brightness parameter handler, named "backlight"
     unsigned fAliasTries = 0;
     volatile UInt32 fAliasBusy = 0;
-    struct Irq { IOFBInterruptProc proc = nullptr; OSObject *target = nullptr; void *ref = nullptr; };
+    struct Irq { IOFBInterruptProc proc = nullptr; OSObject *target = nullptr; void *ref = nullptr; volatile int32_t enabled = 0; };
     Irq fVbl[4], fConnect;   // IOFramebuffer itself and, when it asks, IOAccelDisplayPipe each register a VBL handler
     thread_call_t fVblTimer = nullptr;
     uint64_t fVblNext = 0;
+    volatile int32_t fVblArmed = 0;
+    volatile int32_t fVblSlowWait = 0;
     volatile bool fStopping = false;
     bool fBeside = false;   // another framebuffer (the firmware's IONDRV one) already drives this GPU: not the console
     IOPhysicalAddress fBase = 0;
@@ -106,6 +168,11 @@ private:
     static constexpr uint64_t kFrameNs = 16666667ull;   // 60 Hz, when the refresh cannot be measured
     uint64_t fFrameNs = kFrameNs;
     uint32_t fRefreshMilliHz = 60000, fHTotal = 0, fVTotal = 0;
+    uint32_t fBaseMaxMilliHz = 60000, fCurMilliHz = 60000;
+    IOLock *fDrrLock = nullptr;
+    bool fBoostSaved = false, fMsaIgnoreSet = false;
+    uint32_t fOrigDtoPhase = 0, fOrigDtoModulo = 0, fOrigDppParam = 0, fOrigDppCtrl = 0;
+    uint8_t fOrigDpcd107 = 0x10;
     phx::PanelTiming fPanelTiming = {};
     bool fPanelTimingValid = false;
     static constexpr unsigned kBootHoldSec = 120;   // the boot daemon releases it sooner (debug.phxfb_hold=0)
@@ -237,13 +304,59 @@ private:
         return kIOReturnUnsupported;
     }
 
+    int computeVblEnMask() const {
+        int mask = 0;
+        for (int i = 0; i < 4; i++) {
+            if (__atomic_load_n(&fVbl[i].proc, __ATOMIC_ACQUIRE) &&
+                __atomic_load_n(&fVbl[i].enabled, __ATOMIC_ACQUIRE))
+                mask |= (1 << i);
+        }
+        return mask;
+    }
+
+    bool needsVblTick(bool dark) const {
+        if (!__atomic_load_n(&gVblOnDemand, __ATOMIC_ACQUIRE)) return true;
+        if (computeVblEnMask() != 0) return true;
+        if (__atomic_load_n(&gPhxVsyncPending, __ATOMIC_ACQUIRE) != 0) return true;
+        if (!dark && gDrrEnable && !__atomic_load_n(&gDrrInIdle, __ATOMIC_ACQUIRE)) return true;
+        return false;
+    }
+
+public:
+    void kickVblTimer(bool forceReschedule = false) {
+        if (fStopping || !fVblTimer) return;
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        const bool wasStopped = (__atomic_exchange_n(&fVblArmed, 1, __ATOMIC_ACQ_REL) == 0);
+        const bool wasSlow = (__atomic_exchange_n(&fVblSlowWait, 0, __ATOMIC_ACQ_REL) != 0);
+        if (wasStopped || wasSlow || forceReschedule) {
+            OSAddAtomic64(1, &gVblKicks);
+            const uint64_t now = mach_absolute_time();
+            uint64_t delay;
+            const uint64_t delayNs = (wasStopped || wasSlow) ? 1000000ull : fFrameNs;
+            nanoseconds_to_absolutetime(delayNs, &delay);
+            const uint64_t next = now + delay;
+            __atomic_store_n(&fVblNext, next, __ATOMIC_RELEASE);
+            thread_call_enter_delayed(fVblTimer, next);
+        }
+    }
+
+private:
     static void vblFire(thread_call_param_t p0, thread_call_param_t) {
         PhxAMDFB *me = (PhxAMDFB *)p0;
-        if (me->fStopping || me->fBlDark) return;
-        const uint64_t at = mach_absolute_time(), due = me->fVblNext;
+        if (me->fStopping) return;
+        const bool dark = me->fBlDark;
+        const uint64_t at = mach_absolute_time(), due = __atomic_load_n(&me->fVblNext, __ATOMIC_ACQUIRE);
         uint64_t near; nanoseconds_to_absolutetime(50000, &near);
-        if (gVblStaged && due > at + near) { thread_call_enter_delayed(me->fVblTimer, due); return; }   // an early stage
-        if (due && at > due) {
+        const uint64_t lastPres = __atomic_load_n(&gPhxLastPresentAbs, __ATOMIC_ACQUIRE);
+        int idleMs = gDrrIdleMs;
+        if (idleMs < 50) idleMs = 50;
+        else if (idleMs > 5000) idleMs = 5000;
+        uint64_t idleAbs = 0;
+        nanoseconds_to_absolutetime((uint64_t)idleMs * 1000000ull, &idleAbs);
+        const bool active = !dark && (lastPres != 0) && (at >= lastPres) && ((at - lastPres) < idleAbs);
+        const bool useStaged = !dark && gVblStaged && (active || !gVblIdleCoalesce);
+        if (useStaged && due > at + near) { thread_call_enter_delayed(me->fVblTimer, due); return; }   // an early stage
+        if (!dark && due && at > due) {
             uint64_t ns; absolutetime_to_nanoseconds(at - due, &ns);
             const SInt64 us = (SInt64)(ns / 1000);
             OSAddAtomic64(us, &gVblLateUsSum);
@@ -251,17 +364,335 @@ private:
         }
         OSAddAtomic64(1, &gVblN);
         gPhxVblLastAbs = due ? due : at;   // the vblank this tick stands for
+        // Clear pending vsync BEFORE incrementing gPhxVblSeq so any concurrent performTransaction()
+        // that snapshots the new gPhxVblSeq sets gPhxVsyncPending = 1 AFTER this clear.
+        __atomic_store_n(&gPhxVsyncPending, 0, __ATOMIC_RELEASE);
         __atomic_add_fetch(&gPhxVblSeq, 1, __ATOMIC_RELEASE);
-        for (const Irq &q : me->fVbl) {
+        const bool onDemand = __atomic_load_n(&gVblOnDemand, __ATOMIC_ACQUIRE) != 0;
+        int enMask = 0;
+        for (int i = 0; i < 4; i++) {
+            const Irq &q = me->fVbl[i];
             const IOFBInterruptProc proc = __atomic_load_n(&q.proc, __ATOMIC_ACQUIRE);
-            if (proc) proc(q.target, q.ref);
+            if (!proc) continue;
+            const bool en = __atomic_load_n(&q.enabled, __ATOMIC_ACQUIRE) != 0;
+            if (en) enMask |= (1 << i);
+            if (!onDemand || en) proc(q.target, q.ref);
         }
-        uint64_t period; nanoseconds_to_absolutetime(me->fFrameNs, &period);
+        __atomic_store_n(&gVblEnMask, enMask, __ATOMIC_RELEASE);
+        if (!dark && gDrrEnable) me->drrUpdateFromTick(active);
+        if (me->fStopping) return;
+
+        // Demand-driven VBL: stop ticking when all VBL slots are disabled and no vsync swap is pending.
+        if (onDemand && enMask == 0 && __atomic_load_n(&gPhxVsyncPending, __ATOMIC_ACQUIRE) == 0) {
+            // If DRR is still at active Hz waiting for idleMs, arm ONE single-shot timer to drop to min_hz first.
+            if (!dark && gDrrEnable && !__atomic_load_n(&gDrrInIdle, __ATOMIC_ACQUIRE)) {
+                __atomic_store_n(&me->fVblSlowWait, 1, __ATOMIC_SEQ_CST);
+                if (me->computeVblEnMask() == 0 && __atomic_load_n(&gPhxVsyncPending, __ATOMIC_ACQUIRE) == 0) {
+                    const uint64_t now = mach_absolute_time();
+                    uint64_t target = (lastPres != 0) ? (lastPres + idleAbs + near) : (now + idleAbs);
+                    uint64_t minStep; nanoseconds_to_absolutetime(me->fFrameNs, &minStep);
+                    if (target < now + minStep) target = now + minStep;
+                    __atomic_store_n(&me->fVblNext, target, __ATOMIC_RELEASE);
+                    thread_call_enter_delayed(me->fVblTimer, target);
+                    return;
+                }
+                __atomic_store_n(&me->fVblSlowWait, 0, __ATOMIC_RELEASE);
+            } else {
+                // Race-free Dekker stop: clear fVblArmed = 0 with SEQ_CST, then re-check needsVblTick().
+                __atomic_store_n(&me->fVblSlowWait, 0, __ATOMIC_RELEASE);
+                __atomic_store_n(&me->fVblArmed, 0, __ATOMIC_SEQ_CST);
+                if (!me->needsVblTick(me->fBlDark)) {
+                    OSAddAtomic64(1, &gVblStops);
+                    return;
+                }
+                if (__atomic_exchange_n(&me->fVblArmed, 1, __ATOMIC_ACQ_REL) != 0)
+                    return;   // concurrent kicker already re-armed fVblTimer
+            }
+        }
+
+        // While display is asleep (fBlDark) and a VBL slot is still enabled, keep a 2 Hz VBL heartbeat instead of
+        // stopping completely: IOAcceleratorFamily2 / CoreDisplay power-down flushes arrive up to ~15 s after
+        // displayPower(false) and deadlock WindowServer forever if VBL callbacks stop firing (b55302b regression).
+        const bool nowDark = me->fBlDark;
+        const uint64_t periodNs = nowDark ? 500000000ull : me->fFrameNs;
+        uint64_t period; nanoseconds_to_absolutetime(periodNs, &period);
         const uint64_t now = mach_absolute_time();
-        me->fVblNext = (me->fVblNext && me->fVblNext + period > now) ? me->fVblNext + period : now + period;
+        const uint64_t prevNext = __atomic_load_n(&me->fVblNext, __ATOMIC_ACQUIRE);
+        const uint64_t next = (!nowDark && prevNext && prevNext + period > now) ? prevNext + period : now + period;
+        __atomic_store_n(&me->fVblSlowWait, nowDark ? 1 : 0, __ATOMIC_RELEASE);
+        __atomic_store_n(&me->fVblNext, next, __ATOMIC_RELEASE);
         uint64_t lead; nanoseconds_to_absolutetime(1500000, &lead);
-        thread_call_enter_delayed(me->fVblTimer, gVblStaged ? me->fVblNext - lead : me->fVblNext);
+        thread_call_enter_delayed(me->fVblTimer, (useStaged && next > lead) ? next - lead : next);
     }
+
+    // DCN 3.1.4 AUX0 DPCD helper (segment 2 base 0x34c0 + 0x1f50 = 0x5410)
+    int auxXfer(int cmd, uint32_t addr, uint8_t *data, unsigned len) {
+        if (!fMmio || fMmio->getLength() < 0x5420u * 4) return -1;
+        volatile uint32_t *r = (volatile uint32_t *)fMmio->getVirtualAddress();
+        constexpr uint32_t kAux = 0x34c0 + 0x1f50;
+        for (int retry = 0; retry < 8; retry++) {
+            r[kAux + 2] = r[kAux + 2] | (1u << 16);   // ARB_CONTROL request
+            if (((r[kAux + 2] >> 2) & 3u) != 1u) return -1;
+            r[kAux + 3] = r[kAux + 3] | 2u;           // clear SW_DONE
+            for (int i = 0; i < 100 && (r[kAux + 4] & 1u); i++) IODelay(100);
+            uint8_t req[20];
+            unsigned n = 0;
+            req[n++] = (uint8_t)(((uint32_t)cmd << 4) | ((addr >> 16) & 0xfu));
+            req[n++] = (uint8_t)(addr >> 8);
+            req[n++] = (uint8_t)addr;
+            req[n++] = (uint8_t)(len - 1);
+            if (cmd == 8 && len > 0) {
+                for (unsigned i = 0; i < len && i < 16; i++) req[n++] = data[i];
+            }
+            r[kAux + 1] = (r[kAux + 1] & ~((0x1fu << 16) | (0xfu << 4))) | (n << 16);
+            for (unsigned i = 0; i < n; i++)
+                r[kAux + 6] = 0x80000000u | (i << 16) | ((uint32_t)req[i] << 8);
+            r[kAux + 1] = r[kAux + 1] | 1u;           // GO
+            uint32_t st = 0;
+            for (int i = 0; i < 500 && !((st = r[kAux + 4]) & 1u); i++) IODelay(100);
+            int ret = -1;
+            if ((st & 1u) && !(st & 0x80u) && !(st & 0x7f7f00u)) {
+                unsigned got = (st >> 24) & 0x1fu;
+                r[kAux + 6] = 0x80000000u | 1u;       // RW=read, index=0
+                uint8_t reply = (uint8_t)(r[kAux + 6] >> 8);
+                uint8_t rcode = (reply >> 4) & 0xfu;
+                if (rcode == 0) {
+                    ret = got ? (int)got - 1 : 0;
+                    if (cmd == 9) {
+                        for (int i = 0; i < ret && i < (int)len; i++) data[i] = (uint8_t)(r[kAux + 6] >> 8);
+                    }
+                } else if ((rcode & 2u) || (rcode & 8u)) {
+                    ret = -2;
+                } else {
+                    ret = -3;
+                }
+            }
+            r[kAux + 3] = r[kAux + 3] | 2u;
+            r[kAux + 2] = r[kAux + 2] | (1u << 17);   // ARB release
+            if (ret != -2) return ret;
+            IODelay(1000);
+        }
+        return -2;
+    }
+
+    bool vbiosSmc(uint32_t msg, uint32_t arg, uint32_t *outArg = nullptr) {
+        if (!fMmio || fMmio->getLength() < 0x16300u * 4) return false;
+        volatile uint32_t *r = (volatile uint32_t *)fMmio->getVirtualAddress();
+        constexpr uint32_t kMsg = 0x16283u, kArg = 0x16293u, kResp = 0x1629bu;
+        uint32_t st = 0;
+        for (int i = 0; i < 20000 && (st = r[kResp]) == 0; i++) IODelay(10);
+        if (st == 0) return false;
+        r[kResp] = 0;
+        r[kArg] = arg;
+        r[kMsg] = msg;
+        for (int i = 0; i < 20000 && (st = r[kResp]) == 0; i++) IODelay(10);
+        if (st == 0xFFu) r[kResp] = 1u;
+        if (outArg) *outArg = r[kArg];
+        return st == 1u;
+    }
+
+    void drrApplyTargetLocked(uint32_t targetMilliHz, bool idleState) {
+        if (!fMmio || !fVTotal || !fBaseMaxMilliHz) return;
+        if (targetMilliHz > fBaseMaxMilliHz) targetMilliHz = fBaseMaxMilliHz;
+        if (targetMilliHz < 30000u) targetMilliHz = 30000u;
+        volatile uint32_t *r = (volatile uint32_t *)fMmio->getVirtualAddress();
+        uint64_t vt = ((uint64_t)fVTotal * fBaseMaxMilliHz + (targetMilliHz / 2)) / targetMilliHz;
+        if (vt < fVTotal) vt = fVTotal;
+        if (vt > 8192u) vt = 8192u;
+        if (vt <= fVTotal) {
+            r[0x4ff3u] = 0u;
+            r[0x4ff0u] = 0u;
+            r[0x4ff1u] = 0u;
+        } else {
+            r[0x4ff0u] = (uint32_t)(vt - 1u);
+            r[0x4ff1u] = (uint32_t)(vt - 1u);
+            r[0x4ff3u] = 0x3u;
+        }
+        const uint32_t actualMilliHz = (uint32_t)(((uint64_t)fVTotal * fBaseMaxMilliHz + (vt / 2)) / vt);
+        if (actualMilliHz != fCurMilliHz) {
+            fCurMilliHz = actualMilliHz;
+            fFrameNs = 1000000000000ull / actualMilliHz;
+            nanoseconds_to_absolutetime(fFrameNs, &gPhxFrameAbs);
+            gDrrCurHz = (int)((actualMilliHz + 500u) / 1000u);
+            OSAddAtomic64(1, &gDrrTransitions);
+        }
+        __atomic_store_n(&gDrrInIdle, idleState ? 1 : 0, __ATOMIC_RELEASE);
+    }
+
+    uint32_t drrActiveTargetMilliHz() const {
+        int mx = gDrrMaxHz;
+        if (mx < 48) mx = 48;
+        if (mx > 120) mx = 120;
+        uint32_t want = (uint32_t)mx * 1000u;
+        return want > fBaseMaxMilliHz ? fBaseMaxMilliHz : want;
+    }
+
+    uint32_t drrIdleTargetMilliHz() const {
+        int mn = gDrrMinHz;
+        if (mn < 30) mn = 30;
+        if (mn > 120) mn = 120;
+        uint32_t want = (uint32_t)mn * 1000u;
+        return want > fBaseMaxMilliHz ? fBaseMaxMilliHz : want;
+    }
+
+    void drrUpdateFromTick(bool active) {
+        if (!fDrrLock || !fMmio || fBlDark) return;
+        const uint32_t want = active ? drrActiveTargetMilliHz() : drrIdleTargetMilliHz();
+        if (want == fCurMilliHz && ((__atomic_load_n(&gDrrInIdle, __ATOMIC_ACQUIRE) != 0) == !active))
+            return;
+        if (!IOLockTryLock(fDrrLock)) return;
+        if (gDrrEnable && !fBlDark)
+            drrApplyTargetLocked(want, !active);
+        IOLockUnlock(fDrrLock);
+    }
+
+public:
+    void drrWakeImmediate() {
+        if (!fDrrLock || !fMmio || fBlDark || !gDrrEnable) return;
+        if (!IOLockTryLock(fDrrLock)) return;
+        if (gDrrEnable && !fBlDark && __atomic_load_n(&gDrrInIdle, __ATOMIC_ACQUIRE))
+            drrApplyTargetLocked(drrActiveTargetMilliHz(), false);
+        IOLockUnlock(fDrrLock);
+    }
+
+    IOReturn setDrrEnabled(bool enable) {
+        if (!fDrrLock || !fMmio || !fVTotal) return kIOReturnNotReady;
+        IOLockLock(fDrrLock);
+        if (enable) {
+            uint8_t b = 0;
+            if (!fMsaIgnoreSet && auxXfer(9, 0x107, &b, 1) == 1) {
+                fOrigDpcd107 = b;
+                uint8_t nb = (uint8_t)(b | 0x80u);
+                if (auxXfer(8, 0x107, &nb, 1) >= 0) fMsaIgnoreSet = true;
+            }
+            gDrrEnable = 1;
+            drrApplyTargetLocked(drrActiveTargetMilliHz(), false);
+            PFBLOG("DRR: enabled (base=%u.%03u Hz, range=%d..%d Hz, msa_ignore=%d)",
+                   fBaseMaxMilliHz / 1000, fBaseMaxMilliHz % 1000, gDrrMinHz, gDrrMaxHz, fMsaIgnoreSet ? 1 : 0);
+        } else {
+            gDrrEnable = 0;
+            drrApplyTargetLocked(fBaseMaxMilliHz, false);
+            if (fMsaIgnoreSet) {
+                uint8_t orig = fOrigDpcd107;
+                auxXfer(8, 0x107, &orig, 1);
+                fMsaIgnoreSet = false;
+            }
+            PFBLOG("DRR: disabled (fixed %u.%03u Hz)", fBaseMaxMilliHz / 1000, fBaseMaxMilliHz % 1000);
+        }
+        IOLockUnlock(fDrrLock);
+        return kIOReturnSuccess;
+    }
+
+    IOReturn setBoostHz(int hz) {
+        if (!fDrrLock || !fMmio || !fHTotal || !fVTotal || fMmio->getLength() < 0x16300u * 4)
+            return kIOReturnNotReady;
+        if (hz != 0 && (hz < 48 || hz > 85)) return kIOReturnBadArgument;
+        IOLockLock(fDrrLock);
+        volatile uint32_t *r = (volatile uint32_t *)fMmio->getVirtualAddress();
+        if (!fBoostSaved) {
+            fOrigDtoPhase = r[0x00141u];
+            fOrigDtoModulo = r[0x00142u];
+            fOrigDppParam = r[0x00159u];
+            fOrigDppCtrl = r[0x00176u];
+            fBoostSaved = true;
+        }
+        r[0x4ff3u] = 0u; r[0x4ff0u] = 0u; r[0x4ff1u] = 0u;
+        if (hz == 0) {
+            r[0x00141u] = fOrigDtoPhase;
+            r[0x00142u] = fOrigDtoModulo;
+            r[0x00159u] = fOrigDppParam;
+            r[0x00176u] = fOrigDppCtrl;
+            vbiosSmc(0x4u, 400u);
+            vbiosSmc(0x6u, 400u);
+            gDrrBoostHz = 0;
+        } else {
+            uint64_t pclk = (uint64_t)fHTotal * (uint64_t)fVTotal * (uint64_t)hz;
+            if (pclk > 600000000ull) pclk = 600000000ull;
+            uint32_t clkMhz = (uint32_t)((pclk + 999999ull) / 1000000ull) + 60u;
+            if (clkMhz < 400u) clkMhz = 400u;
+            if (clkMhz > 800u) clkMhz = 800u;
+            if (pclk > 390000000ull) {
+                vbiosSmc(0x4u, clkMhz);
+                vbiosSmc(0x6u, clkMhz);
+                r[0x00159u] = 0x00ff00ffu;
+                r[0x00176u] = fOrigDppCtrl | 1u;
+            }
+            r[0x00141u] = (uint32_t)pclk;
+            r[0x00142u] = 600000000u;
+            if (pclk <= 390000000ull) {
+                r[0x00159u] = fOrigDppParam;
+                r[0x00176u] = fOrigDppCtrl;
+                vbiosSmc(0x4u, 400u);
+                vbiosSmc(0x6u, 400u);
+            }
+            gDrrBoostHz = hz;
+        }
+        IODelay(2000);
+        IOLockUnlock(fDrrLock);
+        recalibrateBase();
+        return kIOReturnSuccess;
+    }
+
+    IOReturn recalibrateBase() {
+        if (!fDrrLock || !fMmio) return kIOReturnNotReady;
+        IOLockLock(fDrrLock);
+        volatile uint32_t *r = (volatile uint32_t *)fMmio->getVirtualAddress();
+        const bool wasDrr = gDrrEnable != 0;
+        r[0x4ff3u] = 0u; r[0x4ff0u] = 0u; r[0x4ff1u] = 0u;
+        IODelay(25000);
+        measureRefresh();
+        fBaseMaxMilliHz = fRefreshMilliHz;
+        fCurMilliHz = fRefreshMilliHz;
+        gDrrCurHz = (int)((fCurMilliHz + 500u) / 1000u);
+        gDrrMaxHz = gDrrCurHz;
+        setProperty("PhxFBRefreshMilliHz", fRefreshMilliHz, 32);
+        if (fHTotal) { setProperty("PhxFBHTotal", fHTotal, 32); setProperty("PhxFBVTotal", fVTotal, 32); }
+        nanoseconds_to_absolutetime(fFrameNs, &gPhxFrameAbs);
+        if (wasDrr) drrApplyTargetLocked(drrActiveTargetMilliHz(), false);
+        IOLockUnlock(fDrrLock);
+        return kIOReturnSuccess;
+    }
+
+    IOReturn setDcnUnusedPg(bool enable) {
+        if (!fDrrLock || !fMmio || fMmio->getLength() < 0x5000u * 4) return kIOReturnNotReady;
+        IOLockLock(fDrrLock);
+        volatile uint32_t *r = (volatile uint32_t *)fMmio->getVirtualAddress();
+        // Linux dcn314_hwseq.c + dcn_3_1_4_sh_mask.h:
+        //   DC_IP_REQUEST_CNTL (0x3555): bit 0 = IP_REQUEST_EN
+        //   DOMAIN*_PG_CONFIG:           bit 0 = DOMAIN_POWER_FORCEON, bit 8 = DOMAIN_POWER_GATE
+        //   DOMAIN*_PG_STATUS (cfg+1):   bits [31:30] = DOMAIN_PGFSM_PWR_STATUS (0 = ON, 2 = PG OFF)
+        // Never gate Pipe 1 / DSC0..1 if ODM combine is active (ODM0_DATA_SRC_SEL 0x4f8b bits [1:0] != 0)
+        const bool odmActive = (r[0x4f8bu] & 0x3u) != 0u;
+        const uint32_t origReq = r[0x3555u];
+        if ((origReq & 1u) == 0u) r[0x3555u] = 1u;
+        const uint32_t domainsSingle[] = { 0x3544u, 0x3546u, 0x3549u, 0x354bu, 0x354du, 0x354fu }; // HUBP1/3, DPP1/3, DSC0..3
+        const uint32_t domainsOdm[] = { 0x354du, 0x354fu }; // DSC2..3 only
+        const uint32_t *list = odmActive ? domainsOdm : domainsSingle;
+        const unsigned cnt = odmActive ? 2u : 6u;
+        const uint32_t wantSts = enable ? 2u : 0u;
+        unsigned ok = 0;
+        for (unsigned i = 0; i < cnt; i++) {
+            uint32_t cfg = r[list[i]];
+            if (enable) {
+                cfg &= ~0x1u;     // DOMAIN_POWER_FORCEON = 0
+                cfg |= 0x100u;    // DOMAIN_POWER_GATE = 1
+            } else {
+                cfg &= ~0x100u;   // DOMAIN_POWER_GATE = 0
+            }
+            r[list[i]] = cfg;
+            for (unsigned w = 0; w < 1000u; w++) {
+                if (((r[list[i] + 1u] >> 30) & 3u) == wantSts) { ok++; break; }
+                IODelay(1);
+            }
+        }
+        if ((origReq & 1u) == 0u) r[0x3555u] = 0u;
+        gDrrDcnPg = enable ? 1 : 0;
+        PFBLOG("DCN PG: unused blocks %s (odmActive=%d, settled=%u/%u)", enable ? "gated" : "powered", odmActive ? 1 : 0, ok, cnt);
+        IOLockUnlock(fDrrLock);
+        return kIOReturnSuccess;
+    }
+
+private:
 
     // The firmware lit the panel at its native refresh, which the VBL timer and the mode must report: they said 60 Hz while
     // the panel scanned at 120 (OTG frame counter: 392 frames in 3.28 s), and WindowServer composited at 60 fps (2026-10-20).
@@ -290,7 +721,7 @@ private:
         const uint32_t frames = (c1 - c0) & 0xffffff;
         if (!ns || frames < 2 || ht < 100 || vt < 100) { PFBLOG("refresh: OTG0 irregular (ctl 0x%x, %u frames), 60 Hz assumed", ctl, frames); return; }
         uint32_t mhz = (uint32_t)(((uint64_t)frames * 1000000000000ull) / ns);
-        static const uint32_t kStd[] = { 48000, 50000, 60000, 75000, 90000, 100000, 120000, 144000, 165000, 240000 };
+        static const uint32_t kStd[] = { 48000, 50000, 60000, 75000, 85000, 90000, 100000, 120000, 144000, 165000, 240000 };
         for (uint32_t k : kStd) if (mhz > k * 49 / 50 && mhz < k * 51 / 50) { mhz = k; break; }
         if (mhz < 24000 || mhz > 360000) { PFBLOG("refresh: %u mHz measured, out of range - 60 Hz assumed", mhz); return; }
         fRefreshMilliHz = mhz; fHTotal = ht; fVTotal = vt;
@@ -347,21 +778,21 @@ public:
         return backlightWrite(level);
     }
     void displayPower(bool on) {
-        if (!fBacklight || on == !fBlDark) return;
+        if (on == !fBlDark) return;
         if (!on) {
-            backlightRead(&fBlSaved);
-            if (!fBlSaved) fBlSaved = kBlMax;
+            if (fBacklight) {
+                backlightRead(&fBlSaved);
+                if (!fBlSaved) fBlSaved = kBlMax;
+            }
             fBlDark = true;
-            backlightWrite(0);
+            __atomic_store_n(&gPhxBacklightDark, 1, __ATOMIC_RELEASE);
+            if (fBacklight) backlightWrite(0);
         } else {
             fBlDark = false;
-            fVblNext = 0;
-            backlightWrite(fBlSaved ? fBlSaved : kBlMax);
-            if (fVblTimer) {
-                uint64_t d; clock_interval_to_deadline((uint32_t)(fFrameNs / 1000), kMicrosecondScale, &d);
-                fVblNext = d;
-                thread_call_enter_delayed(fVblTimer, d);
-            }
+            __atomic_store_n(&gPhxBacklightDark, 0, __ATOMIC_RELEASE);
+            __atomic_store_n(&fVblNext, 0, __ATOMIC_RELEASE);
+            if (fBacklight) backlightWrite(fBlSaved ? fBlSaved : kBlMax);
+            kickVblTimer(true);
         }
         if (fBacklight) fBacklight->setProperty("PhxDark", fBlDark);
         PFBLOG("backlight: display power %s, level %u", on ? "on" : "off", fBlSaved);
@@ -407,7 +838,9 @@ public:
         bzero(info, sizeof(*info));
         info->maxDepthIndex = 0; info->nominalWidth = fWidth; info->nominalHeight = fHeight;
         info->refreshRate = (IOFixed1616)(((uint64_t)fRefreshMilliHz << 16) / 1000);
-        info->flags = kDisplayModeValidFlag | kDisplayModeSafeFlag | kDisplayModeDefaultFlag | kFramebufferSupportsGammaCorrection;
+        info->flags = kDisplayModeValidFlag | kDisplayModeSafeFlag | kDisplayModeDefaultFlag
+                    | kFramebufferSupportsGammaCorrection
+                    | kDisplayModeValidForHiResFlag | kDisplayModeNativeFlag;
         return kIOReturnSuccess;
     }
     UInt64 getPixelFormatsForDisplayMode(IODisplayModeID, IOIndex) override { return 0; }
@@ -450,22 +883,39 @@ public:
     IOReturn registerForInterruptType(IOSelect type, IOFBInterruptProc proc, OSObject *target, void *ref, void **iref) override {
         if (type == kIOFBVBLInterruptType) {
             for (Irq &q : fVbl) if (!q.proc) {
-                q.target = target; q.ref = ref; __atomic_store_n(&q.proc, proc, __ATOMIC_RELEASE);
+                q.target = target; q.ref = ref;
+                __atomic_store_n(&q.enabled, 1, __ATOMIC_RELEASE);
+                __atomic_store_n(&q.proc, proc, __ATOMIC_RELEASE);
+                __atomic_store_n(&gVblEnMask, computeVblEnMask(), __ATOMIC_RELEASE);
                 PFBLOG("VBL handler %u: %s", (unsigned)(&q - fVbl), target ? target->getMetaClass()->getClassName() : "(no target)");
                 if (iref) *iref = &q;
+                kickVblTimer(false);
                 return kIOReturnSuccess;
             }
             PFBLOG("VBL handler refused: all %u taken", (unsigned)(sizeof fVbl / sizeof fVbl[0]));
             return kIOReturnNoResources;
         }
-        if (type == kIOFBConnectInterruptType) { fConnect = { proc, target, ref }; if (iref) *iref = &fConnect; return kIOReturnSuccess; }
+        if (type == kIOFBConnectInterruptType) { fConnect = { proc, target, ref, 1 }; if (iref) *iref = &fConnect; return kIOReturnSuccess; }
         return kIOReturnUnsupported;
     }
     IOReturn unregisterInterrupt(void *iref) override {
-        for (Irq &q : fVbl) if (iref == &q) __atomic_store_n(&q.proc, (IOFBInterruptProc)nullptr, __ATOMIC_RELEASE);
+        for (Irq &q : fVbl) if (iref == &q) {
+            __atomic_store_n(&q.enabled, 0, __ATOMIC_RELEASE);
+            __atomic_store_n(&q.proc, (IOFBInterruptProc)nullptr, __ATOMIC_RELEASE);
+            __atomic_store_n(&gVblEnMask, computeVblEnMask(), __ATOMIC_RELEASE);
+        }
         return kIOReturnSuccess;
     }
-    IOReturn setInterruptState(void *, UInt32) override { return kIOReturnSuccess; }
+    IOReturn setInterruptState(void *iref, UInt32 state) override {
+        for (Irq &q : fVbl) if (iref == &q) {
+            const int32_t en = state ? 1 : 0;
+            __atomic_store_n(&q.enabled, en, __ATOMIC_RELEASE);
+            __atomic_store_n(&gVblEnMask, computeVblEnMask(), __ATOMIC_RELEASE);
+            if (en) kickVblTimer(false);
+            return kIOReturnSuccess;
+        }
+        return kIOReturnSuccess;
+    }
     IOReturn setGammaTable(UInt32, UInt32, UInt32, void *) override { return kIOReturnSuccess; }
     IOReturn setGammaTable(UInt32, UInt32, UInt32, void *, bool) override { return kIOReturnSuccess; }
     IOReturn setCLUTWithEntries(IOColorEntry *, UInt32, UInt32, IOOptionBits) override { return kIOReturnSuccess; }
@@ -575,7 +1025,8 @@ public:
         if (!flags) return kIOReturnBadArgument;
         *flags = 0;
         if (connectIndex == 0 && mode == 1) {
-            *flags = kDisplayModeValidFlag | kDisplayModeSafeFlag | kDisplayModeDefaultFlag;
+            *flags = kDisplayModeValidFlag | kDisplayModeSafeFlag | kDisplayModeDefaultFlag
+                   | kDisplayModeValidForHiResFlag | kDisplayModeNativeFlag;
         } else if (connectIndex == 1 && mode == 2) {
             *flags = kDisplayModeValidFlag | kDisplayModeSafeFlag | kDisplayModeDefaultFlag;
         }
@@ -1007,6 +1458,70 @@ static int phxfb_hdmi_sysctl SYSCTL_HANDLER_ARGS
     return r ? EIO : 0;
 }
 
+void phxDrrNotifyPresent()
+{
+    __atomic_store_n(&gPhxLastPresentAbs, mach_absolute_time(), __ATOMIC_RELEASE);
+    if (gDrrEnable && __atomic_load_n(&gDrrInIdle, __ATOMIC_ACQUIRE) && gPhxPrimaryFB)
+        gPhxPrimaryFB->drrWakeImmediate();
+}
+
+void phxVblNotifyPresent()
+{
+    __atomic_store_n(&gPhxVsyncPending, 1, __ATOMIC_RELEASE);
+    if (gPhxPrimaryFB) gPhxPrimaryFB->kickVblTimer(false);
+}
+
+static int phxfb_vbl_ondemand_sysctl SYSCTL_HANDLER_ARGS
+{
+    int v = __atomic_load_n(&gVblOnDemand, __ATOMIC_ACQUIRE);
+    int err = sysctl_handle_int(oidp, &v, 0, req);
+    if (err || !req->newptr) return err;
+    if (v != 0 && v != 1) return EINVAL;
+    __atomic_store_n(&gVblOnDemand, v, __ATOMIC_RELEASE);
+    if (v == 0 && gPhxPrimaryFB) gPhxPrimaryFB->kickVblTimer(true);
+    return 0;
+}
+
+static int phxfb_drr_sysctl SYSCTL_HANDLER_ARGS
+{
+    int v = gDrrEnable;
+    int err = sysctl_handle_int(oidp, &v, 0, req);
+    if (err || !req->newptr) return err;
+    if (v != 0 && v != 1) return EINVAL;
+    if (!gPhxPrimaryFB) return ENXIO;
+    return gPhxPrimaryFB->setDrrEnabled(v != 0) == kIOReturnSuccess ? 0 : EIO;
+}
+
+static int phxfb_boost_hz_sysctl SYSCTL_HANDLER_ARGS
+{
+    int v = gDrrBoostHz;
+    int err = sysctl_handle_int(oidp, &v, 0, req);
+    if (err || !req->newptr) return err;
+    if (v != 0 && (v < 48 || v > 85)) return EINVAL;
+    if (!gPhxPrimaryFB) return ENXIO;
+    return gPhxPrimaryFB->setBoostHz(v) == kIOReturnSuccess ? 0 : EIO;
+}
+
+static int phxfb_drr_recal_sysctl SYSCTL_HANDLER_ARGS
+{
+    int v = 0;
+    int err = sysctl_handle_int(oidp, &v, 0, req);
+    if (err || !req->newptr) return err;
+    if (v != 1) return EINVAL;
+    if (!gPhxPrimaryFB) return ENXIO;
+    return gPhxPrimaryFB->recalibrateBase() == kIOReturnSuccess ? 0 : EIO;
+}
+
+static int phxfb_dcn_pg_sysctl SYSCTL_HANDLER_ARGS
+{
+    int v = gDrrDcnPg;
+    int err = sysctl_handle_int(oidp, &v, 0, req);
+    if (err || !req->newptr) return err;
+    if (v != 0 && v != 1) return EINVAL;
+    if (!gPhxPrimaryFB) return ENXIO;
+    return gPhxPrimaryFB->setDcnUnusedPg(v != 0) == kIOReturnSuccess ? 0 : EIO;
+}
+
 // The panel's brightness as a display parameter. IOGraphics looks for parameter handlers under the framebuffer, and
 // takes a built-in TFT panel for a backlit one (AppleBacklightDisplay) only while a service named "backlight" exists.
 class PhxBacklight : public IODisplayParameterHandler {
@@ -1186,12 +1701,17 @@ bool PhxAMDFB::start(IOService *provider)
         setProperty("DisplayGammaEntryCount", 256ull, 32);
         setProperty("DisplayGammaEntrySize", 1ull, 32);
         setProperty("PhxFBWidth", fWidth, 32); setProperty("PhxFBHeight", fHeight, 32);   // the AGDC's panel timing reads these
+        fDrrLock = IOLockAlloc();
         measureRefresh();
+        fBaseMaxMilliHz = fRefreshMilliHz;
+        fCurMilliHz = fRefreshMilliHz;
+        gDrrCurHz = (int)((fCurMilliHz + 500u) / 1000u);
+        gDrrMaxHz = gDrrCurHz;
         setProperty("PhxFBRefreshMilliHz", fRefreshMilliHz, 32);
         if (fHTotal) { setProperty("PhxFBHTotal", fHTotal, 32); setProperty("PhxFBVTotal", fVTotal, 32); }   // the AGDC's panel timing
         nanoseconds_to_absolutetime(fFrameNs, &gPhxFrameAbs);
         fVblTimer = thread_call_allocate(vblFire, this);
-        if (fVblTimer) { uint64_t d; clock_interval_to_deadline((uint32_t)(fFrameNs / 1000), kMicrosecondScale, &d); fVblNext = d; thread_call_enter_delayed(fVblTimer, d); }
+        if (fVblTimer) { uint64_t d; clock_interval_to_deadline((uint32_t)(fFrameNs / 1000), kMicrosecondScale, &d); __atomic_store_n(&fVblArmed, 1, __ATOMIC_RELEASE); __atomic_store_n(&fVblNext, d, __ATOMIC_RELEASE); thread_call_enter_delayed(fVblTimer, d); }
         static IOPMPowerState states[2] = {
             { 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
             { 1, kIOPMDeviceUsable, kIOPMPowerOn, kIOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0 },
@@ -1224,6 +1744,11 @@ void PhxAMDFB::stop(IOService *provider)
     poolFree();
     if (fVblTimer) { thread_call_cancel(fVblTimer); while (!thread_call_free(fVblTimer)) { thread_call_cancel(fVblTimer); IOSleep(5); } fVblTimer = nullptr; }
     gPhxFrameAbs = 0;
+    if (fDrrLock) {
+        if (gDrrEnable) setDrrEnabled(false);
+        IOLockFree(fDrrLock);
+        fDrrLock = nullptr;
+    }
     OSSafeReleaseNULL(fMmio);
     OSSafeReleaseNULL(fSurfMap);
     PMstop();
