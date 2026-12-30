@@ -63,6 +63,13 @@ if ! ioreg -rc NMXAccel -d0 | grep -q NMXAccel; then
     gpu_fail "NMXAccel did not start"
 fi
 if [ $M2 = 1 ]; then
+    # Enable 48-120 Hz VESA DSC 1.1 + ODM 2:1 BEFORE debug.phxagdc=1 so PhxFB publishes
+    # 120 Hz to WindowServer from frame 1 (kill switch: touch /Users/Shared/gpu/phxboot-no-dsc120)
+    if [ -x /usr/local/libexec/redmibook-edp-dsc120 ] && [ ! -e "$G/phxboot-no-dsc120" ]; then
+        /usr/local/libexec/redmibook-edp-dsc120 --mode odm2 --hz 120 --dispclk 480 --dcfclk 200 --zstates 0x0600 --persist --recalibrate --quiet && \
+            echo "48-120 Hz DSC 1.1 + ODM 2:1 active (PhxFB recalibrated)" || \
+            echo "WARN: redmibook-edp-dsc120 failed, staying on GOP 48 Hz"
+    fi
     sysctl -w debug.nvaccelfb=1 >/dev/null || m2_fail "framebuffer preparation failed"; sleep 1
     sysctl -w debug.nvaccel_iop=1 >/dev/null || m2_fail "scanout preparation failed"; sysctl -w debug.nvaccelfb=3 >/dev/null || m2_fail "framebuffer arming failed"; sleep 1
     sysctl -w debug.phxagdc=1 >/dev/null || m2_fail "AGDC arming failed"; sleep 1
@@ -100,8 +107,14 @@ echo "done $(date '+%T')"
 # reports within 5 minutes reboot the Mac; three such reboots within an hour take WindowServer off the GPU.
 watch_hangs() {
     local base n now added previous=0
+    local watcher="${PHX_WATCHER:-$G/phxctl/phxwatch}"
     base=$(ls "$DR" | grep -Ec '^WindowServer[-_].*\.(ips|spin)$')
-    while sleep 15; do
+    while true; do
+        if [ -x "$watcher" ]; then
+            "$watcher" "$DR" || break
+        else
+            sleep 15 || break
+        fi
         n=$(ls "$DR" | grep -Ec '^WindowServer[-_].*\.(ips|spin)$')
         if [ "$n" -lt "$base" ]; then
             base=$n; previous=0; continue
