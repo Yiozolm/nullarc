@@ -46,6 +46,11 @@ int sysctl__debug_phx_gfxoff_entries, sysctl__debug_phx_gfxoff_exits, sysctl__de
 int sysctl__debug_phx_wait_spin_us, sysctl__debug_phx_fence_irq, sysctl__debug_phx_irq_state;
 int sysctl__debug_phx_irq_count, sysctl__debug_phx_irq_wakeups, sysctl__debug_phx_irq_polls;
 int sysctl__debug_phx_irq_overflows, sysctl__debug_phx_irq_last_wptr;
+int sysctl__debug_phx_async_retire, sysctl__debug_phx_vm_huge;
+int sysctl__debug_phx_bo_async_freed, sysctl__debug_phx_va_async_unmaps;
+int sysctl__debug_phx_bo_sync_waits, sysctl__debug_phx_async_pending;
+int sysctl__debug_phx_vm_map_pages, sysctl__debug_phx_vm_frag_pages;
+int sysctl__debug_phx_vm_huge_2m, sysctl__debug_phx_vm_map_us, sysctl__debug_phx_vm_map_us_total;
 void sysctl_unregister_oid(int *) {}
 template<class... T> void IOLog(const char *, T...) {}
 struct IOService { unsigned superStops=0; void stop(IOService *) { superStops++; } };

@@ -80,6 +80,8 @@ struct IOAccelPhxNativeClient {
     bool ctx[PHXN_MAX_CTX+1]{};
     uint64_t emitted=0,lastSeq=0;
     unsigned vmid=1;
+    void *defUnmapsHead=nullptr,*defBosHead=nullptr;
+    bool drainDeferred(uint64_t){return true;}
     PhxPendingFences pendingFences;
     IOAccelPhxNativeClient(){ctx[1]=true;}
     Bo *findBo(unsigned h){return h==1 ? &bo : nullptr;}

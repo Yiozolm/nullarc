@@ -14,15 +14,24 @@ class NativeVmTest(unittest.TestCase):
         code = r'''
 #include <cassert>
 #include <cstdint>
+#include <cstdlib>
 #include "phxbringup/PhxRange.h"
 #include "phxbringup/PhxNativeABI.h"
-using IOReturn=int; using IOByteCount=uint64_t; using addr64_t=uint64_t;
+using IOReturn=int; using IOByteCount=uint64_t; using addr64_t=uint64_t; using SInt64=int64_t;
 constexpr int kIOReturnSuccess=0, kIOReturnBadArgument=1, kIOReturnNotReady=2;
 constexpr int kIOReturnVMError=3, kIOReturnNoMemory=4, kIOReturnNotFound=5;
 constexpr int kIOReturnUnsupported=6, kIOReturnNoResources=7, kIOReturnBusy=8, kIOReturnTimeout=9;
 constexpr int kIOMemoryMapperNone=0, kMaxMaps=1;
-constexpr uint64_t kPtAddrMask=0x0000fffffffff000ull, kPteSysFlags=0x77;
+constexpr uint64_t kPtAddrMask=0x0000fffffffff000ull, kPteSysFlags=0x77, kPdePteBit=1ull<<54;
 constexpr uint64_t kVaMask=(1ull<<48)-1;
+volatile int gVmHuge=0, gAsyncRetire=0;
+SInt64 gVmMapPages=0, gVmFragPages=0, gVmHuge2m=0, gVmMapUsLast=0, gVmMapUsTotal=0;
+SInt64 gVaAsyncUnmaps=0, gBoSyncWaits=0, gAsyncPending=0;
+uint64_t mach_absolute_time() { return 0; }
+void absolutetime_to_nanoseconds(uint64_t a, uint64_t *n) { *n = a; }
+void OSAddAtomic64(SInt64 v, SInt64 *p) { *p += v; }
+void *IOMallocZero(size_t n) { return std::calloc(1, n); }
+void IOFree(void *p, size_t) { std::free(p); }
 struct Lock { bool held=false; };
 void IOLockLock(Lock *l) { assert(!l->held); l->held=true; }
 void IOLockUnlock(Lock *l) { assert(l->held); l->held=false; }
@@ -43,6 +52,7 @@ struct PhxBringup {
     unsigned tlbs=0;
     Lock mutex; Lock *gpuLock=&mutex;
     VmCtx *vmCtx(uint32_t h) { return h==1 && vm[0].busy ? vm : nullptr; }
+    uint64_t *vmPde0(VmCtx &, uint64_t, bool) { return nullptr; }
     uint64_t *vmPte(VmCtx &, uint64_t va, bool allocate) {
         assert(gpuLock->held);
         unsigned index=(va-0x10000)/4096; assert(index<2);
@@ -54,6 +64,7 @@ struct PhxBringup {
     void gfxOffDisallow() {}
     void gfxOffAllow() {}
     bool gpuReady() { return true; }
+    uint64_t gpuRetired() { return 0; }
     IOReturn vmUnmap(uint32_t, uint64_t, uint64_t);
     IOReturn vmMap(uint32_t, uint64_t, IOMemoryDescriptor *, uint64_t, uint64_t);
 };
@@ -64,11 +75,19 @@ struct IOAccelPhxNativeClient {
     struct Map {
         bool used; uint32_t handle; uint64_t va,size,off; uint32_t flags;
     } maps[1]{};
+    struct DeferredUnmap { DeferredUnmap *next; uint64_t retireSeq; uint64_t va, size; };
+    static constexpr uint32_t kMaxDeferredUnmaps=512;
     PhxBringup *owner;
     unsigned vmid=1;
+    uint64_t lastSeq=0;
+    DeferredUnmap *defUnmapsHead=nullptr, *defUnmapsTail=nullptr;
+    void *defBosHead=nullptr;
+    uint32_t defUnmapCount=0;
     Bo *findBo(unsigned h) { return h==1 ? &bo : nullptr; }
     bool ensureVmid() { return true; }
     bool waitIdle() { return true; }
+    bool waitForSeq(uint64_t) { return true; }
+    bool drainDeferred(uint64_t) { return true; }
     IOReturn doGemVa(IOExternalMethodArguments *);
 };
 '''
@@ -169,6 +188,109 @@ int main() {
             path = pathlib.Path(tmp)
             (path / 'test.cpp').write_text(code)
             subprocess.run(['clang++', '-std=c++17', '-Wall', '-Wextra', '-Werror',
+                            str(path / 'test.cpp'), '-o', str(path / 'test')], check=True)
+            subprocess.run([str(path / 'test')], check=True)
+
+    def test_vm_batching_clflush_dedup_frag_and_huge_2m(self):
+        source = (ROOT / 'src/phxbringup/PhxBringup.cpp').read_text()
+        code = r'''
+#include <cassert>
+#include <cstdint>
+#include "phxbringup/PhxRange.h"
+using IOReturn=int; using IOByteCount=uint64_t; using addr64_t=uint64_t; using SInt64=int64_t;
+constexpr int kIOReturnSuccess=0, kIOReturnBadArgument=1, kIOReturnNotReady=2;
+constexpr int kIOReturnVMError=3, kIOReturnNoMemory=4, kIOReturnTimeout=9;
+constexpr int kIOMemoryMapperNone=0;
+constexpr uint64_t kPtAddrMask=0x0000fffffffff000ull, kPteSysFlags=0x77ull|(4ull<<48), kPdePteBit=1ull<<54;
+volatile int gVmHuge=0;
+SInt64 gVmMapPages=0, gVmFragPages=0, gVmHuge2m=0, gVmMapUsLast=0, gVmMapUsTotal=0;
+uint64_t mach_absolute_time() { return 0; }
+void absolutetime_to_nanoseconds(uint64_t a, uint64_t *n) { *n = a; }
+void OSAddAtomic64(SInt64 v, SInt64 *p) { *p += v; }
+struct Lock { bool held=false; };
+void IOLockLock(Lock *l) { assert(!l->held); l->held=true; }
+void IOLockUnlock(Lock *l) { assert(l->held); l->held=false; }
+unsigned flushes=0;
+void flushLine(void *) { flushes++; }
+struct IOMemoryDescriptor {
+    uint64_t total=4ull<<20, segSize=64ull<<10, basePa=0x2000000ull;
+    uint64_t failAt=~0ull;
+    unsigned reads=0;
+    uint64_t getLength() { return total; }
+    addr64_t getPhysicalSegment(uint64_t off, IOByteCount *len, int) {
+        reads++;
+        if (off >= failAt) { *len = 0; return 0; }
+        *len = segSize;
+        return basePa + off;
+    }
+};
+struct PhxBringup {
+    struct VmCtx { bool busy=true; unsigned hw=8; } vm[1];
+    alignas(4096) uint64_t pde0[4]{};
+    alignas(4096) uint64_t ptb[4][512]{};
+    unsigned pteWalks=0, tlbs=0;
+    Lock mutex; Lock *gpuLock=&mutex;
+    VmCtx *vmCtx(uint32_t h) { return h==1 ? vm : nullptr; }
+    uint64_t *vmPde0(VmCtx &, uint64_t va, bool) { return &pde0[(va >> 21) & 3]; }
+    uint64_t *vmPte(VmCtx &, uint64_t va, bool) {
+        pteWalks++;
+        uint32_t d = static_cast<uint32_t>((va >> 21) & 3);
+        if (pde0[d] & kPdePteBit) return nullptr;
+        return &ptb[d][(va >> 12) & 511];
+    }
+    bool vmHealthy() const { return true; }
+    bool vmFlushTlb(unsigned) { tlbs++; return true; }
+    void gfxOffDisallow() {}
+    void gfxOffAllow() {}
+    IOReturn vmUnmap(uint32_t, uint64_t, uint64_t);
+    IOReturn vmMap(uint32_t, uint64_t, IOMemoryDescriptor *, uint64_t, uint64_t);
+};
+'''
+        code += method(source, 'IOReturn PhxBringup::vmMap(')
+        code += method(source, 'IOReturn PhxBringup::vmUnmap(')
+        code += r'''
+int main() {
+    PhxBringup owner;
+    IOMemoryDescriptor md;
+
+    // 1. Mode 0: 64 KiB contiguous -> 1 getPhysicalSegment, 1 vmPte walk, 2 clflushes (128B / 64B).
+    gVmHuge = 0; flushes = 0;
+    assert(owner.vmMap(1, 0x200000, &md, 0, 64<<10) == kIOReturnSuccess);
+    assert(md.reads == 1 && owner.pteWalks == 1 && flushes == 2);
+    for (int i = 0; i < 16; i++)
+        assert(owner.ptb[1][i] == ((0x2000000ull + i*4096ull) | kPteSysFlags));
+    flushes = 0; owner.pteWalks = 0;
+    assert(owner.vmUnmap(1, 0x200000, 64<<10) == kIOReturnSuccess);
+    assert(owner.pteWalks == 1 && flushes == 2 && owner.ptb[1][0] == 0 && owner.ptb[1][15] == 0);
+
+    // 2. Mode 1: 64 KiB aligned contiguous -> AMDGPU_PTE_FRAG(4) = 0x200 on all 16 PTEs.
+    gVmHuge = 1; gVmFragPages = 0; md.reads = 0; owner.pteWalks = 0; flushes = 0;
+    assert(owner.vmMap(1, 0x200000, &md, 0, 64<<10) == kIOReturnSuccess);
+    assert(md.reads == 1 && owner.pteWalks == 1 && flushes == 2 && gVmFragPages == 16);
+    for (int i = 0; i < 16; i++)
+        assert(owner.ptb[1][i] == ((0x2000000ull + i*4096ull) | kPteSysFlags | (4ull << 7)));
+    assert(owner.vmUnmap(1, 0x200000, 64<<10) == kIOReturnSuccess);
+
+    // 3. Mode 2: 2 MiB aligned contiguous -> PDB0 AMDGPU_PDE_PTE | FRAG(9), 0 PTB walks, 1 clflush!
+    gVmHuge = 2; gVmHuge2m = 0; md.segSize = 2ull<<20; md.reads = 0; owner.pteWalks = 0; flushes = 0;
+    assert(owner.vmMap(1, 0x400000, &md, 0, 2ull<<20) == kIOReturnSuccess);
+    assert(md.reads == 1 && owner.pteWalks == 0 && flushes == 1 && gVmHuge2m == 1);
+    assert(owner.pde0[2] == (0x2000000ull | kPteSysFlags | kPdePteBit | (9ull << 7)));
+    flushes = 0;
+    assert(owner.vmUnmap(1, 0x400000, 2ull<<20) == kIOReturnSuccess);
+    assert(owner.pde0[2] == 0 && flushes == 1 && owner.pteWalks == 0);
+
+    // 4. Mode 2 rollback: first 2 MiB huge succeeds, second segment fails -> pde0 cleanly rolled back!
+    md.failAt = 2ull<<20; md.reads = 0;
+    assert(owner.vmMap(1, 0x400000, &md, 0, 4ull<<20) == kIOReturnVMError);
+    assert(owner.pde0[2] == 0 && owner.pde0[3] == 0);
+}
+'''
+        with tempfile.TemporaryDirectory() as tmp:
+            path = pathlib.Path(tmp)
+            (path / 'test.cpp').write_text(code)
+            subprocess.run(['clang++', '-std=c++17', '-Wall', '-Wextra', '-Werror',
+                            '-fsanitize=address,undefined', '-I' + str(ROOT / 'src'),
                             str(path / 'test.cpp'), '-o', str(path / 'test')], check=True)
             subprocess.run([str(path / 'test')], check=True)
 

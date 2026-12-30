@@ -30,7 +30,7 @@
 #include "PhxPendingFences.h"
 #include "PhxRange.h"
 
-#define PHX_KEXT_BUILD 40u
+#define PHX_KEXT_BUILD 41u
 
 // debug.phxbos_flush: how a client's BOs are made coherent around each submission and each completed wait.
 // 2 = clflush every line (the bring-up way), 1 = clflushopt (the same lines, pipelined), 0 = none (the GPU maps system
@@ -108,6 +108,17 @@ static SInt64 gIrqCount = 0;
 static SInt64 gIrqWakeups = 0;
 static SInt64 gIrqPolls = 0;
 static SInt64 gIrqOverflows = 0;
+static volatile int gAsyncRetire = 0;
+static volatile int gVmHuge = 0;
+static SInt64 gBoAsyncFreed = 0;
+static SInt64 gVaAsyncUnmaps = 0;
+static SInt64 gBoSyncWaits = 0;
+static SInt64 gAsyncPending = 0;
+static SInt64 gVmMapPages = 0;
+static SInt64 gVmFragPages = 0;
+static SInt64 gVmHuge2m = 0;
+static SInt64 gVmMapUsLast = 0;
+static SInt64 gVmMapUsTotal = 0;
 
 static int phx_gfxoff_sysctl SYSCTL_HANDLER_ARGS;
 static int phx_cgpg_sysctl SYSCTL_HANDLER_ARGS;
@@ -143,6 +154,28 @@ SYSCTL_QUAD(_debug, OID_AUTO, phx_irq_overflows, CTLFLAG_RD | CTLFLAG_LOCKED, &g
             "IH v6.0 ring buffer overflows recovered");
 SYSCTL_INT(_debug, OID_AUTO, phx_irq_last_wptr, CTLFLAG_RD | CTLFLAG_LOCKED, &gIrqLastWptr, 0,
            "latest IH v6.0 WPTR byte offset observed in ISR");
+SYSCTL_INT(_debug, OID_AUTO, phx_async_retire, CTLFLAG_RW | CTLFLAG_LOCKED, (int *)&gAsyncRetire, 0,
+           "1 = defer busy BO free / VA unmap until GPU fence retires (0 = synchronous waitIdle)");
+SYSCTL_INT(_debug, OID_AUTO, phx_vm_huge, CTLFLAG_RW | CTLFLAG_LOCKED, (int *)&gVmHuge, 0,
+           "GPUVM large pages: 0 = 4 KiB PTEs, 1 = PTE_FRAG L1 coalescing, 2 = PTE_FRAG + 2 MiB PDB0 PDE_PTE");
+SYSCTL_QUAD(_debug, OID_AUTO, phx_bo_async_freed, CTLFLAG_RD | CTLFLAG_LOCKED, &gBoAsyncFreed,
+            "BO frees deferred asynchronously without stalling GPU pipeline");
+SYSCTL_QUAD(_debug, OID_AUTO, phx_va_async_unmaps, CTLFLAG_RD | CTLFLAG_LOCKED, &gVaAsyncUnmaps,
+            "VA unmaps deferred asynchronously without stalling GPU pipeline");
+SYSCTL_QUAD(_debug, OID_AUTO, phx_bo_sync_waits, CTLFLAG_RD | CTLFLAG_LOCKED, &gBoSyncWaits,
+            "BO free / VA unmap / VA collision calls that waited for GPU fence");
+SYSCTL_QUAD(_debug, OID_AUTO, phx_async_pending, CTLFLAG_RD | CTLFLAG_LOCKED, &gAsyncPending,
+            "currently pending deferred BO frees and VA unmaps awaiting fence retirement");
+SYSCTL_QUAD(_debug, OID_AUTO, phx_vm_map_pages, CTLFLAG_RD | CTLFLAG_LOCKED, &gVmMapPages,
+            "total 4 KiB pages mapped by vmMap()");
+SYSCTL_QUAD(_debug, OID_AUTO, phx_vm_frag_pages, CTLFLAG_RD | CTLFLAG_LOCKED, &gVmFragPages,
+            "4 KiB pages mapped with PTE_FRAG >= 1 (L1 TLB coalesced)");
+SYSCTL_QUAD(_debug, OID_AUTO, phx_vm_huge_2m, CTLFLAG_RD | CTLFLAG_LOCKED, &gVmHuge2m,
+            "2 MiB contiguous ranges mapped as huge pages (PDB0 PDE_PTE or FRAG=9)");
+SYSCTL_QUAD(_debug, OID_AUTO, phx_vm_map_us, CTLFLAG_RD | CTLFLAG_LOCKED, &gVmMapUsLast,
+            "duration in microseconds of the most recent vmMap() call");
+SYSCTL_QUAD(_debug, OID_AUTO, phx_vm_map_us_total, CTLFLAG_RD | CTLFLAG_LOCKED, &gVmMapUsTotal,
+            "cumulative microseconds spent inside vmMap()");
 static volatile UInt32 gSysctlUp;
 
 // psp_gfx_rb_frame (64 B) — the ring entry the PSP reads. Only 5 fields are set; the rest stay zero
@@ -313,6 +346,7 @@ private:
     VmCtx *vmCtx(uint32_t handle) { return handle && handle <= kMaxCtx && vm[handle - 1].busy ? &vm[handle - 1] : nullptr; }
     uint64_t *ptTable(const VmCtx &c, uint64_t phys) const;
     uint64_t ptTablePhys(VmCtx &c, uint32_t i);
+    uint64_t *vmPde0(VmCtx &c, uint64_t va, bool alloc);
     uint64_t *vmPte(VmCtx &c, uint64_t va, bool alloc);
     bool vmFlushTlb(uint32_t vmid);
     bool vmFaulted{false};
@@ -385,6 +419,18 @@ private:
         uint64_t va, size, off;
         uint32_t flags;
     };
+    struct DeferredUnmap {
+        DeferredUnmap *next;
+        uint64_t retireSeq;
+        uint64_t va, size;
+    };
+    struct DeferredBo {
+        DeferredBo *next;
+        uint64_t retireSeq;
+        Bo bo;
+    };
+    static constexpr uint32_t kMaxDeferredBos = 256;
+    static constexpr uint32_t kMaxDeferredUnmaps = 512;
 
     IOReturn dispatchMethod(uint32_t selector, IOExternalMethodArguments *a);
     IOReturn doHello(IOExternalMethodArguments *a);
@@ -418,7 +464,10 @@ private:
     Bo *findBo(uint32_t h);
     bool ibCovered(uint64_t vaCanon, uint64_t bytes);
     void freeAll();
+    bool waitForSeq(uint64_t target);
     bool waitIdle();
+    bool drainDeferred(uint64_t retired);
+    void dropDeferredAll();
 
     PhxBringup *owner{nullptr};
     IOLock *lock{nullptr};
@@ -434,6 +483,10 @@ private:
     uint64_t visUsed{0}, hiUsed{0}, gttUsed{0}, hostUsed{0};
     task_t task{nullptr};
     uint64_t emitted{0};
+    int lastIbMap{-1};
+    DeferredUnmap *defUnmapsHead{nullptr}, *defUnmapsTail{nullptr};
+    DeferredBo *defBosHead{nullptr}, *defBosTail{nullptr};
+    uint32_t defUnmapCount{0}, defBoCount{0};
     PhxPendingFences pendingFences;
     void retireFences(uint64_t retired, bool publish = true);
 };
@@ -640,6 +693,17 @@ void PhxBringup::stop(IOService *provider) {
         sysctl_unregister_oid(&sysctl__debug_phx_irq_polls);
         sysctl_unregister_oid(&sysctl__debug_phx_irq_overflows);
         sysctl_unregister_oid(&sysctl__debug_phx_irq_last_wptr);
+        sysctl_unregister_oid(&sysctl__debug_phx_async_retire);
+        sysctl_unregister_oid(&sysctl__debug_phx_vm_huge);
+        sysctl_unregister_oid(&sysctl__debug_phx_bo_async_freed);
+        sysctl_unregister_oid(&sysctl__debug_phx_va_async_unmaps);
+        sysctl_unregister_oid(&sysctl__debug_phx_bo_sync_waits);
+        sysctl_unregister_oid(&sysctl__debug_phx_async_pending);
+        sysctl_unregister_oid(&sysctl__debug_phx_vm_map_pages);
+        sysctl_unregister_oid(&sysctl__debug_phx_vm_frag_pages);
+        sysctl_unregister_oid(&sysctl__debug_phx_vm_huge_2m);
+        sysctl_unregister_oid(&sysctl__debug_phx_vm_map_us);
+        sysctl_unregister_oid(&sysctl__debug_phx_vm_map_us_total);
         gSysctlUp = 0;
     }
     if (quarantine) {
@@ -1387,6 +1451,7 @@ IOReturn PhxBringup::sysMemLocked(uint64_t op, uint64_t a, uint64_t b, uint64_t 
 // PTEs with MTYPE 4, invalidation on engine 17, and an ACQUIRE/RELEASE_MEM GL2 writeback after each IB.
 static constexpr uint32_t kFirstUserVmid = 8, kNumUserVmids = 8;   // VMIDs 8..15, lent to client contexts (vmBind)
 static constexpr uint64_t kPteSysFlags = 0x77ull | (4ull << 48);  // VALID SYSTEM SNOOPED EXEC READ WRITE, MTYPE 4
+static constexpr uint64_t kPdePteBit = 1ull << 54;                // AMDGPU_PDE_PTE: treat PDB0 entry as 2 MiB leaf PTE
 static constexpr uint64_t kPtAddrMask = 0x0000FFFFFFFFF000ull;
 // GC registers (absolute dword index, GC base 0x1260): context n = context 0 + n (CNTL) / + 2n (address pairs),
 // invalidation engine 17
@@ -1424,6 +1489,29 @@ uint64_t PhxBringup::ptTablePhys(VmCtx &c, uint32_t i) {
     return c.chunkPhys[k] + static_cast<uint64_t>(i % kPtChunkPages) * 4096;
 }
 
+uint64_t *PhxBringup::vmPde0(VmCtx &c, uint64_t va, bool alloc) {
+    uint64_t tbl = c.phys;
+    for (int shift = 39; shift >= 30; shift -= 9) {
+        uint64_t *t = ptTable(c, tbl);
+        if (!t)
+            return nullptr;
+        uint64_t *e = t + ((va >> shift) & 511);
+        if (!(*e & 1)) {
+            if (!alloc || c.used >= c.pages)
+                return nullptr;
+            const uint64_t child = ptTablePhys(c, c.used);
+            if (!child)
+                return nullptr;
+            c.used++;
+            *e = child | 7;
+            flushLine(e);
+        }
+        tbl = *e & kPtAddrMask;
+    }
+    uint64_t *t = ptTable(c, tbl);
+    return t ? t + ((va >> 21) & 511) : nullptr;
+}
+
 uint64_t *PhxBringup::vmPte(VmCtx &c, uint64_t va, bool alloc) {
     uint64_t tbl = c.phys;
     for (int shift = 39; shift >= 21; shift -= 9) {
@@ -1440,6 +1528,8 @@ uint64_t *PhxBringup::vmPte(VmCtx &c, uint64_t va, bool alloc) {
             c.used++;
             *e = child | 7;
             flushLine(e);
+        } else if (shift == 21 && (*e & kPdePteBit)) {
+            return nullptr; // already mapped as a 2 MiB huge-page leaf at PDB0
         }
         tbl = *e & kPtAddrMask;
     }
@@ -1624,38 +1714,131 @@ IOReturn PhxBringup::vmMap(uint32_t handle, uint64_t va, IOMemoryDescriptor *md,
     if (!md || !size || ((va | off | size) & 4095) ||
         !phxRangeFits(off, size, md->getLength()) || !phxRangeFits(va, size, 1ull << 48))
         return kIOReturnBadArgument;
+    const uint64_t t0 = mach_absolute_time();
     IOLockLock(gpuLock);
     if (!vmHealthy() || !vmCtx(handle)) {
         IOLockUnlock(gpuLock);
         return kIOReturnNotReady;
     }
     VmCtx &c = vm[handle - 1];
+    const int hugeMode = __atomic_load_n(&gVmHuge, __ATOMIC_ACQUIRE);
     IOReturn r = kIOReturnSuccess;
     uint64_t mapped = 0;
-    for (; mapped < size; mapped += 4096) {
+    SInt64 fragPages = 0;
+    SInt64 huge2m = 0;
+    while (mapped < size) {
         IOByteCount segLen = 0;
-        const addr64_t pa = md->getPhysicalSegment(off + mapped, &segLen, kIOMemoryMapperNone);
-        if (!pa || (pa & 4095) || segLen < 4096) {
+        const addr64_t segPa = md->getPhysicalSegment(off + mapped, &segLen, kIOMemoryMapperNone);
+        if (!segPa || (segPa & 4095) || segLen < 4096) {
             r = kIOReturnVMError;
             break;
         }
-        uint64_t *pte = vmPte(c, va + mapped, true);
-        if (!pte) {
-            r = kIOReturnNoMemory;
-            break;
+        uint64_t segBytes = segLen & ~4095ull;
+        if (segBytes > size - mapped)
+            segBytes = size - mapped;
+        uint64_t segOff = 0;
+        while (segOff < segBytes) {
+            const uint64_t curVa = va + mapped;
+            const uint64_t curPa = segPa + segOff;
+            const uint64_t segRem = segBytes - segOff;
+            // Optional 2 MiB PDB0 HugePage (AMDGPU_PDE_PTE | FRAG=9) when both VA and PA are 2 MiB aligned
+            // and the PDB0 slot is currently empty (avoids allocating a 4 KiB PTB and populates L2+L1 TLB directly).
+            if (hugeMode >= 2 && ((curVa | curPa) & 0x1FFFFFull) == 0 && segRem >= 0x200000ull) {
+                uint64_t *pde0 = vmPde0(c, curVa, true);
+                if (!pde0) {
+                    r = kIOReturnNoMemory;
+                    break;
+                }
+                if (!(*pde0 & 1)) {
+                    *pde0 = (curPa & kPtAddrMask) | kPteSysFlags | kPdePteBit | (9ull << 7);
+                    flushLine(pde0);
+                    mapped += 0x200000ull;
+                    segOff += 0x200000ull;
+                    fragPages += 512;
+                    huge2m++;
+                    continue;
+                }
+            }
+            const uint64_t ptRem = 0x200000ull - (curVa & 0x1FFFFFull);
+            const uint64_t spanBytes = segRem < ptRem ? segRem : ptRem;
+            const uint32_t spanPages = static_cast<uint32_t>(spanBytes >> 12);
+            uint64_t *pte = vmPte(c, curVa, true);
+            if (!pte) {
+                r = kIOReturnNoMemory;
+                break;
+            }
+            uint32_t p = 0;
+            while (p < spanPages) {
+                uint32_t frag = 0;
+                uint32_t step = 1;
+                if (hugeMode >= 1) {
+                    const uint64_t pVa = curVa + static_cast<uint64_t>(p) * 4096ull;
+                    const uint64_t pPa = curPa + static_cast<uint64_t>(p) * 4096ull;
+                    const uint32_t remP = spanPages - p;
+                    for (uint32_t f = 9; f >= 1; f--) {
+                        const uint32_t needP = 1u << f;
+                        if (needP <= remP && (((pVa | pPa) & ((4096ull << f) - 1ull)) == 0)) {
+                            frag = f;
+                            step = needP;
+                            break;
+                        }
+                    }
+                }
+                const uint64_t flags = kPteSysFlags | (static_cast<uint64_t>(frag) << 7);
+                for (uint32_t j = 0; j < step; j++) {
+                    const uint32_t idx = p + j;
+                    pte[idx] = ((curPa + static_cast<uint64_t>(idx) * 4096ull) & kPtAddrMask) | flags;
+                    // Flush each 64-byte cache line once (at its last 8-byte slot or the end of the span).
+                    if (((reinterpret_cast<uintptr_t>(pte + idx) & 63u) == 56u) || (idx + 1u == spanPages))
+                        flushLine(pte + idx);
+                }
+                if (frag > 0) {
+                    fragPages += step;
+                    if (frag == 9)
+                        huge2m++;
+                }
+                p += step;
+            }
+            mapped += spanBytes;
+            segOff += spanBytes;
         }
-        *pte = (pa & kPtAddrMask) | kPteSysFlags;
-        flushLine(pte);
+        if (r != kIOReturnSuccess)
+            break;
     }
     if (r != kIOReturnSuccess) {
-        // The caller publishes no Map on failure, so no PTE from this attempt may survive.
-        for (uint64_t p = 0; p < mapped; p += 4096) {
-            uint64_t *pte = vmPte(c, va + p, false);
-            if (pte) {
-                *pte = 0;
-                flushLine(pte);
+        // The caller publishes no Map on failure, so no PTE/PDE from this attempt may survive.
+        uint64_t p = 0;
+        while (p < mapped) {
+            const uint64_t curVa = va + p;
+            const uint64_t rem = mapped - p;
+            if ((curVa & 0x1FFFFFull) == 0 && rem >= 0x200000ull) {
+                uint64_t *pde0 = vmPde0(c, curVa, false);
+                if (pde0 && (*pde0 & kPdePteBit)) {
+                    *pde0 = 0;
+                    flushLine(pde0);
+                    p += 0x200000ull;
+                    continue;
+                }
             }
+            const uint64_t ptRem = 0x200000ull - (curVa & 0x1FFFFFull);
+            const uint64_t spanBytes = rem < ptRem ? rem : ptRem;
+            const uint32_t spanPages = static_cast<uint32_t>(spanBytes >> 12);
+            uint64_t *pte = vmPte(c, curVa, false);
+            if (pte) {
+                for (uint32_t j = 0; j < spanPages; j++) {
+                    pte[j] = 0;
+                    if (((reinterpret_cast<uintptr_t>(pte + j) & 63u) == 56u) || (j + 1u == spanPages))
+                        flushLine(pte + j);
+                }
+            }
+            p += spanBytes;
         }
+    } else {
+        OSAddAtomic64(static_cast<SInt64>(mapped >> 12), &gVmMapPages);
+        if (fragPages)
+            OSAddAtomic64(fragPages, &gVmFragPages);
+        if (huge2m)
+            OSAddAtomic64(huge2m, &gVmHuge2m);
     }
     if (c.hw) {
         gfxOffDisallow();
@@ -1664,6 +1847,11 @@ IOReturn PhxBringup::vmMap(uint32_t handle, uint64_t va, IOMemoryDescriptor *md,
         gfxOffAllow();
     }
     IOLockUnlock(gpuLock);
+    uint64_t dtNs = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time() - t0, &dtNs);
+    const SInt64 dtUs = static_cast<SInt64>(dtNs / 1000ull);
+    gVmMapUsLast = dtUs;
+    OSAddAtomic64(dtUs, &gVmMapUsTotal);
     return r;
 }
 
@@ -1674,12 +1862,31 @@ IOReturn PhxBringup::vmUnmap(uint32_t handle, uint64_t va, uint64_t size) {
         return kIOReturnNotReady;
     }
     VmCtx &c = vm[handle - 1];
-    for (uint64_t p = 0; p < size; p += 4096) {
-        uint64_t *pte = vmPte(c, va + p, false);
-        if (pte) {
-            *pte = 0;
-            flushLine(pte);
+    uint64_t p = 0;
+    while (p < size) {
+        const uint64_t curVa = va + p;
+        const uint64_t rem = size - p;
+        if ((curVa & 0x1FFFFFull) == 0 && rem >= 0x200000ull) {
+            uint64_t *pde0 = vmPde0(c, curVa, false);
+            if (pde0 && (*pde0 & kPdePteBit)) {
+                *pde0 = 0;
+                flushLine(pde0);
+                p += 0x200000ull;
+                continue;
+            }
         }
+        const uint64_t ptRem = 0x200000ull - (curVa & 0x1FFFFFull);
+        const uint64_t spanBytes = rem < ptRem ? rem : ptRem;
+        const uint32_t spanPages = static_cast<uint32_t>(spanBytes >> 12);
+        uint64_t *pte = vmPte(c, curVa, false);
+        if (pte) {
+            for (uint32_t j = 0; j < spanPages; j++) {
+                pte[j] = 0;
+                if (((reinterpret_cast<uintptr_t>(pte + j) & 63u) == 56u) || (j + 1u == spanPages))
+                    flushLine(pte + j);
+            }
+        }
+        p += spanBytes;
     }
     bool flushed = true;
     if (c.hw) {
@@ -2255,6 +2462,17 @@ IOReturn PhxBringup::newUserClient(task_t owningTask, void *securityID, UInt32 t
         sysctl_register_oid(&sysctl__debug_phx_irq_polls);
         sysctl_register_oid(&sysctl__debug_phx_irq_overflows);
         sysctl_register_oid(&sysctl__debug_phx_irq_last_wptr);
+        sysctl_register_oid(&sysctl__debug_phx_async_retire);
+        sysctl_register_oid(&sysctl__debug_phx_vm_huge);
+        sysctl_register_oid(&sysctl__debug_phx_bo_async_freed);
+        sysctl_register_oid(&sysctl__debug_phx_va_async_unmaps);
+        sysctl_register_oid(&sysctl__debug_phx_bo_sync_waits);
+        sysctl_register_oid(&sysctl__debug_phx_async_pending);
+        sysctl_register_oid(&sysctl__debug_phx_vm_map_pages);
+        sysctl_register_oid(&sysctl__debug_phx_vm_frag_pages);
+        sysctl_register_oid(&sysctl__debug_phx_vm_huge_2m);
+        sysctl_register_oid(&sysctl__debug_phx_vm_map_us);
+        sysctl_register_oid(&sysctl__debug_phx_vm_map_us_total);
     }
     if (type != PHXN_UC_TYPE)
         return kIOReturnBadArgument;
@@ -2307,8 +2525,80 @@ void IOAccelPhxNativeClient::retireFences(uint64_t retired, bool publish) {
     }
 }
 
+void IOAccelPhxNativeClient::dropDeferredAll() {
+    while (defUnmapsHead) {
+        DeferredUnmap *u = defUnmapsHead;
+        defUnmapsHead = u->next;
+        if (vmid && owner)
+            owner->vmUnmap(vmid, u->va, u->size);
+        defUnmapCount--;
+        OSAddAtomic64(-1, &gAsyncPending);
+        IOFree(u, sizeof(*u));
+    }
+    defUnmapsTail = nullptr;
+    while (defBosHead) {
+        DeferredBo *d = defBosHead;
+        defBosHead = d->next;
+        if (d->bo.host)
+            hostUsed -= d->bo.size;
+        else if (d->bo.domain == 2)
+            gttUsed -= d->bo.size;
+        else if (d->bo.bits & PHXN_PLACED_HI_POOL)
+            hiUsed -= d->bo.size;
+        else
+            visUsed -= d->bo.size;
+        boRelease(d->bo);
+        defBoCount--;
+        OSAddAtomic64(-1, &gAsyncPending);
+        IOFree(d, sizeof(*d));
+    }
+    defBosTail = nullptr;
+}
+
+bool IOAccelPhxNativeClient::drainDeferred(uint64_t retired) {
+    // Always unmap PTEs BEFORE releasing backing BOs so no valid PTE can ever point to freed RAM.
+    while (defUnmapsHead && defUnmapsHead->retireSeq <= retired) {
+        DeferredUnmap *u = defUnmapsHead;
+        if (vmid && owner) {
+            const IOReturn r = owner->vmUnmap(vmid, u->va, u->size);
+            if (r != kIOReturnSuccess)
+                return false;
+        }
+        defUnmapsHead = u->next;
+        if (!defUnmapsHead)
+            defUnmapsTail = nullptr;
+        defUnmapCount--;
+        OSAddAtomic64(-1, &gAsyncPending);
+        IOFree(u, sizeof(*u));
+    }
+    bool anyBo = false;
+    while (defBosHead && defBosHead->retireSeq <= retired) {
+        DeferredBo *d = defBosHead;
+        defBosHead = d->next;
+        if (!defBosHead)
+            defBosTail = nullptr;
+        defBoCount--;
+        OSAddAtomic64(-1, &gAsyncPending);
+        if (d->bo.host)
+            hostUsed -= d->bo.size;
+        else if (d->bo.domain == 2)
+            gttUsed -= d->bo.size;
+        else if (d->bo.bits & PHXN_PLACED_HI_POOL)
+            hiUsed -= d->bo.size;
+        else
+            visUsed -= d->bo.size;
+        boRelease(d->bo);
+        IOFree(d, sizeof(*d));
+        anyBo = true;
+    }
+    if (anyBo)
+        retireFences(retired);
+    return true;
+}
+
 void IOAccelPhxNativeClient::freeAll() {
     retireFences(~0ull, false);
+    dropDeferredAll();
     if (maps && vmid && owner) {
         for (int i = 0; i < kMaxMaps; i++) {
             if (maps[i].used) {
@@ -2508,6 +2798,8 @@ IOReturn IOAccelPhxNativeClient::doHello(IOExternalMethodArguments *a) {
 IOReturn IOAccelPhxNativeClient::doQueryInfo(IOExternalMethodArguments *a) {
     if (!shape(a, 0, 0, 0, sizeof(phxn_info)))
         return kIOReturnBadArgument;
+    if ((defUnmapsHead || defBosHead) && owner->gpuReady())
+        drainDeferred(owner->gpuRetired());
     phxn_info inf;
     bzero(&inf, sizeof(inf));
     inf.abi_version = PHXN_ABI_VERSION;
@@ -2585,28 +2877,41 @@ IOReturn IOAccelPhxNativeClient::doBoCreate(IOExternalMethodArguments *a) {
         return kIOReturnUnsupported;
     if (f & (PHX_AMDGPU_GEM_CREATE_ENCRYPTED | PHX_AMDGPU_GEM_CREATE_CP_MQD_GFX9 | PHX_AMDGPU_GEM_CREATE_PREEMPTIBLE))
         return kIOReturnUnsupported;
+    if (defUnmapsHead || defBosHead)
+        drainDeferred(owner->gpuRetired());
 
     uint32_t domain, bits;
     uint64_t *pool;
-    if (d & PHX_AMDGPU_GEM_DOMAIN_VRAM) {
-        if (phxRangeFits(visUsed, size, kVisTotal)) {
-            domain = 4;
-            bits = PHXN_PLACED_CPU_MAPPABLE | PHXN_PLACED_ZEROED;
-            pool = &visUsed;
-        } else if ((f & PHX_AMDGPU_GEM_CREATE_NO_CPU_ACCESS) && !(f & PHX_AMDGPU_GEM_CREATE_CPU_ACCESS_REQUIRED) &&
-                   phxRangeFits(hiUsed, size, kHiTotal)) {
-            domain = 4;
-            bits = PHXN_PLACED_HI_POOL | PHXN_PLACED_ZEROED;
-            pool = &hiUsed;
+    for (int attempt = 0;; attempt++) {
+        if (d & PHX_AMDGPU_GEM_DOMAIN_VRAM) {
+            if (phxRangeFits(visUsed, size, kVisTotal)) {
+                domain = 4;
+                bits = PHXN_PLACED_CPU_MAPPABLE | PHXN_PLACED_ZEROED;
+                pool = &visUsed;
+                break;
+            }
+            if ((f & PHX_AMDGPU_GEM_CREATE_NO_CPU_ACCESS) && !(f & PHX_AMDGPU_GEM_CREATE_CPU_ACCESS_REQUIRED) &&
+                phxRangeFits(hiUsed, size, kHiTotal)) {
+                domain = 4;
+                bits = PHXN_PLACED_HI_POOL | PHXN_PLACED_ZEROED;
+                pool = &hiUsed;
+                break;
+            }
         } else {
-            return kIOReturnNoMemory;
+            if (size <= kGttMaxBo && phxRangeFits(gttUsed, size, kGttCap)) {
+                domain = 2;
+                bits = PHXN_PLACED_ZEROED;
+                pool = &gttUsed;
+                break;
+            }
         }
-    } else {
-        if (size > kGttMaxBo || !phxRangeFits(gttUsed, size, kGttCap))
-            return kIOReturnNoMemory;
-        domain = 2;
-        bits = PHXN_PLACED_ZEROED;
-        pool = &gttUsed;
+        if (attempt == 0 && defBosTail) {
+            OSAddAtomic64(1, &gBoSyncWaits);
+            if (waitForSeq(defBosTail->retireSeq))
+                drainDeferred(owner->gpuRetired());
+            continue;
+        }
+        return kIOReturnNoMemory;
     }
 
     uint32_t h = 1;
@@ -2635,17 +2940,48 @@ IOReturn IOAccelPhxNativeClient::doBoCreate(IOExternalMethodArguments *a) {
 }
 
 // Called under the client lock, so no later submission can race resource teardown.
-bool IOAccelPhxNativeClient::waitIdle() {
+bool IOAccelPhxNativeClient::waitForSeq(uint64_t target) {
     if (!owner->vmHealthy())
         return false;
-    if (!lastSeq)
+    if (!target)
         return true;
+    uint64_t retired = owner->gpuRetired();
+    if (retired >= target)
+        return true;
+    if (__atomic_load_n(&gFenceIrq, __ATOMIC_ACQUIRE)) {
+        const uint64_t timeoutNs = 5000000000ull;
+        int spinUs = gWaitSpinUs;
+        if (spinUs < 0)
+            spinUs = 0;
+        else if (spinUs > 50)
+            spinUs = 50;
+        const uint64_t spinNs = static_cast<uint64_t>(spinUs) * 1000ull;
+        const uint64_t startAbs = mach_absolute_time();
+        while (retired < target) {
+            uint64_t elapsedNs = 0;
+            absolutetime_to_nanoseconds(mach_absolute_time() - startAbs, &elapsedNs);
+            if (elapsedNs >= timeoutNs)
+                break;
+            if (elapsedNs < spinNs) {
+                IODelay(10);
+                retired = owner->gpuRetired();
+            } else if (!owner->waitForFenceIrq(target, timeoutNs - elapsedNs, retired)) {
+                IOSleep(1);
+                retired = owner->gpuRetired();
+            }
+        }
+        return retired >= target;
+    }
     for (unsigned i = 0; i < 5000; i++) {
-        if (owner->gpuRetired() >= lastSeq)
+        if (owner->gpuRetired() >= target)
             return true;
         IOSleep(1);
     }
-    return owner->gpuRetired() >= lastSeq;
+    return owner->gpuRetired() >= target;
+}
+
+bool IOAccelPhxNativeClient::waitIdle() {
+    return waitForSeq(lastSeq);
 }
 
 IOReturn IOAccelPhxNativeClient::doBoFree(IOExternalMethodArguments *a) {
@@ -2655,9 +2991,87 @@ IOReturn IOAccelPhxNativeClient::doBoFree(IOExternalMethodArguments *a) {
     Bo *b = findBo(h);
     if (!b)
         return kIOReturnNotFound;
+    uint64_t retired = owner->gpuRetired();
+    if (defUnmapsHead || defBosHead) {
+        if (!drainDeferred(retired))
+            return kIOReturnTimeout;
+    }
+    if (lastSeq > retired && __atomic_load_n(&gAsyncRetire, __ATOMIC_ACQUIRE) &&
+        owner->vmHealthy() && defBoCount < kMaxDeferredBos) {
+        uint32_t mcnt = 0;
+        for (int i = 0; i < kMaxMaps; i++)
+            if (maps[i].used && maps[i].handle == h)
+                mcnt++;
+        if (defUnmapCount + mcnt <= kMaxDeferredUnmaps) {
+            DeferredBo *db = static_cast<DeferredBo *>(IOMallocZero(sizeof(DeferredBo)));
+            DeferredUnmap *uHead = nullptr, *uTail = nullptr;
+            bool ok = db != nullptr;
+            if (ok && mcnt) {
+                for (int i = 0; i < kMaxMaps; i++) {
+                    if (!maps[i].used || maps[i].handle != h)
+                        continue;
+                    DeferredUnmap *u = static_cast<DeferredUnmap *>(IOMallocZero(sizeof(DeferredUnmap)));
+                    if (!u) {
+                        ok = false;
+                        break;
+                    }
+                    u->retireSeq = lastSeq;
+                    u->va = maps[i].va;
+                    u->size = maps[i].size;
+                    if (!uHead)
+                        uHead = uTail = u;
+                    else {
+                        uTail->next = u;
+                        uTail = u;
+                    }
+                }
+            }
+            if (ok) {
+                if (uHead) {
+                    if (!defUnmapsHead)
+                        defUnmapsHead = uHead;
+                    else
+                        defUnmapsTail->next = uHead;
+                    defUnmapsTail = uTail;
+                    defUnmapCount += mcnt;
+                    for (int i = 0; i < kMaxMaps; i++)
+                        if (maps[i].used && maps[i].handle == h)
+                            maps[i].used = false;
+                    OSAddAtomic64(static_cast<SInt64>(mcnt), &gVaAsyncUnmaps);
+                    OSAddAtomic64(static_cast<SInt64>(mcnt), &gAsyncPending);
+                }
+                db->retireSeq = lastSeq;
+                db->bo = *b;
+                *b = Bo{};
+                if (!defBosHead)
+                    defBosHead = db;
+                else
+                    defBosTail->next = db;
+                defBosTail = db;
+                defBoCount++;
+                OSAddAtomic64(1, &gBoAsyncFreed);
+                OSAddAtomic64(1, &gAsyncPending);
+                return kIOReturnSuccess;
+            }
+            if (db)
+                IOFree(db, sizeof(*db));
+            while (uHead) {
+                DeferredUnmap *next = uHead->next;
+                IOFree(uHead, sizeof(*uHead));
+                uHead = next;
+            }
+        }
+    }
+    if (lastSeq > retired)
+        OSAddAtomic64(1, &gBoSyncWaits);
     if (!waitIdle())
         return kIOReturnBusy;
-    retireFences(owner->gpuRetired());
+    retired = owner->gpuRetired();
+    if (defUnmapsHead || defBosHead) {
+        if (!drainDeferred(retired))
+            return kIOReturnTimeout;
+    }
+    retireFences(retired);
     for (int i = 0; i < kMaxMaps; i++)
         if (maps[i].used && maps[i].handle == h) {
             if (vmid && owner) {
@@ -2698,8 +3112,19 @@ IOReturn IOAccelPhxNativeClient::doBoImportHost(IOExternalMethodArguments *a) {
     if (!va || !size || (va & 4095) || (size & 4095) || a->scalarInput[2] || a->scalarInput[3] || !task ||
         !phxRangeFits(va, size, ~0ull))
         return kIOReturnBadArgument;
-    if (size > kHostMaxBo || !phxRangeFits(hostUsed, size, kHostCap))
+    if (defUnmapsHead || defBosHead)
+        drainDeferred(owner->gpuRetired());
+    if (size > kHostMaxBo)
         return kIOReturnNoMemory;
+    if (!phxRangeFits(hostUsed, size, kHostCap)) {
+        if (defBosTail) {
+            OSAddAtomic64(1, &gBoSyncWaits);
+            if (waitForSeq(defBosTail->retireSeq))
+                drainDeferred(owner->gpuRetired());
+        }
+        if (!phxRangeFits(hostUsed, size, kHostCap))
+            return kIOReturnNoMemory;
+    }
     uint32_t h = 1;
     while (h < PHXN_MAX_BOS && bos[h].md)
         h++;
@@ -2749,6 +3174,10 @@ IOReturn IOAccelPhxNativeClient::doGemVa(IOExternalMethodArguments *a) {
         return kIOReturnBadArgument;
 
     if (v->operation == PHX_AMDGPU_VA_OP_MAP) {
+        if (defUnmapsHead || defBosHead) {
+            if (!drainDeferred(owner->gpuRetired()))
+                return kIOReturnTimeout;
+        }
         int freei = -1;
         for (int i = 0; i < kMaxMaps; i++) {
             if (!maps[i].used) {
@@ -2761,6 +3190,18 @@ IOReturn IOAccelPhxNativeClient::doGemVa(IOExternalMethodArguments *a) {
         }
         if (freei < 0)
             return kIOReturnNoMemory;
+        uint64_t overlapSeq = 0;
+        for (DeferredUnmap *u = defUnmapsHead; u; u = u->next) {
+            if (va < u->va + u->size && u->va < va + v->map_size && u->retireSeq > overlapSeq)
+                overlapSeq = u->retireSeq;
+        }
+        if (overlapSeq) {
+            OSAddAtomic64(1, &gBoSyncWaits);
+            if (!waitForSeq(overlapSeq))
+                return kIOReturnBusy;
+            if (!drainDeferred(owner->gpuRetired()))
+                return kIOReturnTimeout;
+        }
         maps[freei] = Map{true, v->handle, va, v->map_size, v->offset_in_bo, v->flags};
         if (owner->gpuReady()) {
             const IOReturn r = ensureVmid() ? owner->vmMap(vmid, va, b->md, v->offset_in_bo, v->map_size) : kIOReturnNoResources;
@@ -2774,6 +3215,32 @@ IOReturn IOAccelPhxNativeClient::doGemVa(IOExternalMethodArguments *a) {
     }
     for (int i = 0; i < kMaxMaps; i++) {
         if (maps[i].used && maps[i].handle == v->handle && maps[i].va == va && maps[i].size == v->map_size) {
+            uint64_t retired = owner->gpuRetired();
+            if (defUnmapsHead || defBosHead) {
+                if (!drainDeferred(retired))
+                    return kIOReturnTimeout;
+            }
+            if (lastSeq > retired && __atomic_load_n(&gAsyncRetire, __ATOMIC_ACQUIRE) &&
+                owner->vmHealthy() && defUnmapCount < kMaxDeferredUnmaps) {
+                DeferredUnmap *u = static_cast<DeferredUnmap *>(IOMallocZero(sizeof(DeferredUnmap)));
+                if (u) {
+                    u->retireSeq = lastSeq;
+                    u->va = va;
+                    u->size = v->map_size;
+                    if (!defUnmapsHead)
+                        defUnmapsHead = u;
+                    else
+                        defUnmapsTail->next = u;
+                    defUnmapsTail = u;
+                    defUnmapCount++;
+                    maps[i].used = false;
+                    OSAddAtomic64(1, &gVaAsyncUnmaps);
+                    OSAddAtomic64(1, &gAsyncPending);
+                    return kIOReturnSuccess;
+                }
+            }
+            if (lastSeq > retired)
+                OSAddAtomic64(1, &gBoSyncWaits);
             if (!waitIdle())
                 return kIOReturnBusy;
             if (vmid) {
@@ -2817,10 +3284,18 @@ bool IOAccelPhxNativeClient::ibCovered(uint64_t vaCanon, uint64_t bytes) {
     uint64_t cur = vaCanon & kVaMask;
     const uint64_t end = cur + bytes;
     while (cur < end) {
+        if (lastIbMap >= 0 && lastIbMap < kMaxMaps) {
+            const Map &mp = maps[lastIbMap];
+            if (mp.used && (mp.flags & PHX_AMDGPU_VM_PAGE_EXECUTABLE) && cur >= mp.va && cur < mp.va + mp.size) {
+                cur = mp.va + mp.size < end ? mp.va + mp.size : end;
+                continue;
+            }
+        }
         bool ok = false;
         for (int i = 0; i < kMaxMaps; i++) {
             const Map &mp = maps[i];
             if (mp.used && (mp.flags & PHX_AMDGPU_VM_PAGE_EXECUTABLE) && cur >= mp.va && cur < mp.va + mp.size) {
+                lastIbMap = i;
                 cur = mp.va + mp.size < end ? mp.va + mp.size : end;
                 ok = true;
                 break;
@@ -2914,7 +3389,10 @@ IOReturn IOAccelPhxNativeClient::doSubmit(IOExternalMethodArguments *a) {
         bcopy(in + sizeof(h), &ib0, sizeof(ib0));
         if (!ensureVmid())
             return kIOReturnNoResources;
-        retireFences(owner->gpuRetired());
+        const uint64_t retiredNow = owner->gpuRetired();
+        retireFences(retiredNow);
+        if (defUnmapsHead || defBosHead)
+            drainDeferred(retiredNow);
         PhxPendingFence *pending = fb ? static_cast<PhxPendingFence *>(IOMallocZero(sizeof(PhxPendingFence))) : nullptr;
         if (fb && !pending)
             return kIOReturnNoMemory;
@@ -3283,6 +3761,8 @@ IOReturn IOAccelPhxNativeClient::doWaitSeq(IOExternalMethodArguments *a) {
             IOLockLock(lock);
             flushBos();
             retireFences(retired);
+            if (defUnmapsHead || defBosHead)
+                drainDeferred(retired);
             IOLockUnlock(lock);
         }
         a->scalarOutput[0] = retired < target;

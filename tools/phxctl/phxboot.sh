@@ -68,6 +68,15 @@ if [ ! -e "$G/phxboot-no-irq" ]; then
         echo "IH v6.0 MSI fence interrupts active (kill switch: $G/phxboot-no-irq)" || \
         echo "WARN: debug.phx_fence_irq=1 failed, staying on poll wait"
 fi
+# Track P3-A: async BO/VA retirement + GFX11 PTE_FRAG L1 TLB coalescing
+if [ ! -e "$G/phxboot-no-async" ]; then
+    sysctl -w debug.phx_async_retire=1 >/dev/null 2>&1 && \
+        echo "Async BO/VA retirement active (kill switch: $G/phxboot-no-async)" || true
+fi
+if [ ! -e "$G/phxboot-no-huge" ]; then
+    sysctl -w debug.phx_vm_huge=1 >/dev/null 2>&1 && \
+        echo "GFX11 PTE_FRAG L1 TLB coalescing active (mode 1; kill switch: $G/phxboot-no-huge)" || true
+fi
 for i in $(seq 1 20); do ioreg -rc NMXAccel -d0 | grep -q NMXAccel && break; sleep 1; done
 if ! ioreg -rc NMXAccel -d0 | grep -q NMXAccel; then
     gpu_fail "NMXAccel did not start"
