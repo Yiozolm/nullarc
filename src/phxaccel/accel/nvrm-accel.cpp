@@ -1069,6 +1069,11 @@ static SInt64 gIopReadUs, gIopCopyUs, gIopCopyUsMax, gIopCopyUsSum;
 extern uint64_t gPhxVblLastAbs, gPhxFrameAbs;
 extern void phxDrrNotifyPresent();
 extern void phxVblNotifyPresent();
+extern volatile int gPhxZcMode;
+extern int phxZcFlipSurface(IOService *fb, OSObject *surfOwner, uint32_t surfId, IOMemoryDescriptor *md,
+                            uint32_t w, uint32_t h, uint32_t pitch, uint32_t fmt, uint64_t *flipUsOut);
+extern void phxZcEnsureHome(IOService *fb);
+static int gIopSrcFmt = 0;
 static uint64_t gIopLastAbs;
 static SInt64 gCntIopGap[4], gIopPhaseUsSum;
 static int gIopSse = 0;   // debug.nvaccel_iop_sse
@@ -1208,6 +1213,7 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
         nvSurfWaitReady(s->getSurfaceID());   // a copied frame is read here, so its GPU work must be done first
         if (!nvAccelSurfCopyReady(s, head)) return kIOReturnSuccess;
         const unsigned fmt = s->getPixelFormat();
+        gIopSrcFmt = (int)fmt;
         // WindowServer moves the display surface to 10-bit 'l10r' (ARGB2101010) once colour management is up; the panel
         // is 8-bit XRGB, so those frames are narrowed while copied
         l10r = fmt == 0x6C313072u;
@@ -1217,6 +1223,30 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
         if (P < 4 * W || (P & 3)) NVIOP_FAIL(kIOReturnBadArgument, "surface %llux%llu: row pitch %llu is under 4*W or not word-aligned", W, H, P);
         IOMemoryDescriptor *md = s->getMemoryDescriptor();
         if (!md) NVIOP_FAIL(kIOReturnNoMemory, "surface 0x%x has no memory descriptor", s->getSurfaceID());
+        if (__atomic_load_n(&gPhxZcMode, __ATOMIC_ACQUIRE) >= 2) {
+            uint64_t flipUs = 0;
+            if (phxZcFlipSurface(fb, (OSObject *)s, s->getSurfaceID(), md, (uint32_t)W, (uint32_t)H, (uint32_t)P, fmt, &flipUs) == 0) {
+                const uint64_t tNow = mach_absolute_time();
+                const uint64_t fr = __atomic_load_n(&gPhxFrameAbs, __ATOMIC_ACQUIRE);
+                if (fr) {
+                    const uint64_t prev = gIopLastAbs;
+                    gIopLastAbs = tNow;
+                    if (prev && tNow > prev) {
+                        const uint64_t g = tNow - prev;
+                        OSAddAtomic64(1, &gCntIopGap[g < fr * 3 / 2 ? 0 : g < fr * 5 / 2 ? 1 : g < fr * 7 / 2 ? 2 : 3]);
+                    }
+                    const uint64_t v = gPhxVblLastAbs;
+                    if (v && tNow > v) { uint64_t ns; absolutetime_to_nanoseconds(tNow - v, &ns); OSAddAtomic64((SInt64)(ns / 1000), &gIopPhaseUsSum); }
+                }
+                fIopVblSeq = __atomic_load_n(&gPhxVblSeq, __ATOMIC_ACQUIRE);
+                if (gIopVsync) phxVblNotifyPresent();
+                OSAddAtomic64(1, &gCntIopSrcSurf);
+                OSAddAtomic64(1, &gCntIopOk);
+                OSAddAtomic64(1, &gCntIopOkHead[head]);
+                return kIOReturnSuccess;
+            }
+            phxZcEnsureHome(fb);
+        }
         src = (const volatile unsigned int *)iopMapSurface(s->getSurfaceID(), md, H * P);
         if (!src) NVIOP_FAIL(kIOReturnVMError, "surface 0x%x would not prepare/map %llu bytes", s->getSurfaceID(), H * P);
         w = (unsigned)W; h = (unsigned)H; pitch = (unsigned)P;
@@ -1233,6 +1263,7 @@ IOReturn NVDisplayPipe::performTransaction(IOAccelDisplayPipeTransaction2 *txn)
     if (w != q.width || h != q.height) NVIOP_FAIL(kIOReturnBadArgument, "source %ux%u is not the scanout's %ux%u", w, h, q.width, q.height);
 
     nvAccelIopHome(fb, head);
+    if (__atomic_load_n(&gPhxZcMode, __ATOMIC_ACQUIRE) != 1) phxZcEnsureHome(fb);
     const unsigned words = (((pitch < q.pitch) ? pitch : q.pitch) & ~3u) / 4;
     const unsigned spr = pitch / 4, dpr = q.pitch / 4;
     volatile unsigned int *d = (volatile unsigned int *)q.kva;
@@ -1490,6 +1521,7 @@ NVACCEL_CNT(nvaccel_iop_blank,        gCntIopBlank,       "K6: frames copied who
 static SInt64 gCntIopCopySkip;
 NVACCEL_CNT(nvaccel_iop_copy_skip,    gCntIopCopySkip,    "frames kept on the panel because the surface's newest pixels were not yet in system memory");
 SYSCTL_INT(_debug, OID_AUTO, nvaccel_iop_bench, CTLFLAG_RW | CTLFLAG_LOCKED, &gIopBench, 0, "1 = time a read-only pass over the next copied frame's source (nvaccel_iop_read_us)");
+SYSCTL_INT(_debug, OID_AUTO, nvaccel_iop_src_fmt, CTLFLAG_RD | CTLFLAG_LOCKED, &gIopSrcFmt, 0, "FourCC pixel format of the last presented IOSurface (0x42475241=BGRA, 0x6c313072=l10r)");
 SYSCTL_INT(_debug, OID_AUTO, nvaccel_iop_sse, CTLFLAG_RW | CTLFLAG_LOCKED, &gIopSse, 0, "1 = copy frames with SSE4.1 streaming loads (fast from write-combined surfaces), 0 = 8-byte loads (default until proven)");
 NVACCEL_CNT(nvaccel_iop_read_us,      gIopReadUs,         "the last bench: microseconds to read one frame's source");
 NVACCEL_CNT(nvaccel_iop_copy_us,      gIopCopyUs,         "microseconds the last copied frame took");
@@ -1649,6 +1681,7 @@ static void nvaccelInstallSysctl(void)
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_src_res);    sysctl_register_oid(&sysctl__debug_nvaccel_iop_src_surf);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_blank);      sysctl_register_oid(&sysctl__debug_nvaccel_iop_copy_skip);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_bench);      sysctl_register_oid(&sysctl__debug_nvaccel_iop_read_us);
+    sysctl_register_oid(&sysctl__debug_nvaccel_iop_src_fmt);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_sse);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_copy_us);    sysctl_register_oid(&sysctl__debug_nvaccel_iop_copy_us_max);
     sysctl_register_oid(&sysctl__debug_nvaccel_iop_copy_us_sum);

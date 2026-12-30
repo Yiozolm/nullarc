@@ -113,6 +113,38 @@ SYSCTL_PROC(_debug, OID_AUTO, phxfb_hdmi, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOC
             NULL, 0, phxfb_hdmi_sysctl, "I",
             "1 = spawn PhxHDMIHead (external 1080p60 HDMI head), 0 = terminate it");
 
+// DCN 3.1.4 Zero-Copy GART scan-out (Track P1): default 0 (OFF) so boot stays 100% on the proven SSE copy path.
+//   0 = off (return HOME to VRAM offset 0), 1 = 2 s GART loopback self-test (auto-reverts),
+//   2 = 5 s real IOSurface zero-copy trial (auto-reverts), 3 = continuous real IOSurface zero-copy.
+volatile int gPhxZcMode = 0;
+static int gZcState = 0;
+static int gZcPteLo = 0x77;          // VALID | SYSTEM | SNOOPED | EXEC | READ | WRITE
+static int gZcPteHi = 0x00040000;    // MTYPE=4 << 48 (proven Phoenix GFX11 snooped sysram PTE)
+static int gZcMmhub = 1;             // 1 = program MMHUB + DCN VMID0/15, 0 = DCN VMID0/15 only
+static SInt64 gZcFlips = 0, gZcFallbacks = 0, gZcSlotMaps = 0, gZcFlipUs = 0, gZcFlipUsSum = 0;
+static int phxfb_zerocopy_sysctl SYSCTL_HANDLER_ARGS;
+SYSCTL_PROC(_debug, OID_AUTO, phxfb_zerocopy, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN,
+            NULL, 0, phxfb_zerocopy_sysctl, "I",
+            "DCN 3.1.4 zero-copy scanout: 0=off, 1=2s GART loopback test, 2=5s real ZC trial, 3=continuous ZC");
+SYSCTL_INT(_debug, OID_AUTO, phxfb_zc_state, CTLFLAG_RD | CTLFLAG_LOCKED, &gZcState, 0,
+           "zero-copy engine status (0=idle, 100=loopback OK, 200/201=trial, 300/301=continuous, <0=error)");
+SYSCTL_QUAD(_debug, OID_AUTO, phxfb_zc_flips, CTLFLAG_RD | CTLFLAG_LOCKED, &gZcFlips,
+            "count of successful zero-copy hardware page flips");
+SYSCTL_QUAD(_debug, OID_AUTO, phxfb_zc_fallbacks, CTLFLAG_RD | CTLFLAG_LOCKED, &gZcFallbacks,
+            "count of frames that fell back to SSE copy while zero-copy was active");
+SYSCTL_QUAD(_debug, OID_AUTO, phxfb_zc_slot_maps, CTLFLAG_RD | CTLFLAG_LOCKED, &gZcSlotMaps,
+            "count of IOSurface GART slot PTE mappings performed");
+SYSCTL_QUAD(_debug, OID_AUTO, phxfb_zc_flip_us, CTLFLAG_RD | CTLFLAG_LOCKED, &gZcFlipUs,
+            "microseconds taken by the last zero-copy flip");
+SYSCTL_QUAD(_debug, OID_AUTO, phxfb_zc_flip_us_sum, CTLFLAG_RD | CTLFLAG_LOCKED, &gZcFlipUsSum,
+            "total microseconds spent in zero-copy flips");
+SYSCTL_INT(_debug, OID_AUTO, phxfb_zc_pte_lo, CTLFLAG_RW | CTLFLAG_LOCKED, &gZcPteLo, 0,
+           "low 32-bit PTE flags for DCN GART system-RAM pages (default 0x77)");
+SYSCTL_INT(_debug, OID_AUTO, phxfb_zc_pte_hi, CTLFLAG_RW | CTLFLAG_LOCKED, &gZcPteHi, 0,
+           "high 32-bit PTE flags for DCN GART system-RAM pages (default 0x00040000 = MTYPE 4)");
+SYSCTL_INT(_debug, OID_AUTO, phxfb_zc_mmhub, CTLFLAG_RW | CTLFLAG_LOCKED, &gZcMmhub, 0,
+           "1 = program MMHUB VM + DCN VMID0/15, 0 = DCN VMID0/15 only");
+
 static struct sysctl_oid *const kFbOids[] = { &sysctl__debug_phxfb_alias, &sysctl__debug_phxfb_vbl_staged,
                                               &sysctl__debug_phxfb_vbl_idle_coalesce, &sysctl__debug_phxfb_vbl_ondemand,
                                               &sysctl__debug_phxfb_vbl_slot1_idle_hz,
@@ -123,7 +155,12 @@ static struct sysctl_oid *const kFbOids[] = { &sysctl__debug_phxfb_alias, &sysct
                                               &sysctl__debug_phxfb_drr_max_hz, &sysctl__debug_phxfb_drr_cur_hz,
                                               &sysctl__debug_phxfb_drr_idle_ms, &sysctl__debug_phxfb_drr_transitions,
                                               &sysctl__debug_phxfb_boost_hz, &sysctl__debug_phxfb_drr_recalibrate,
-                                              &sysctl__debug_phxfb_dcn_pg, &sysctl__debug_phxfb_hdmi };
+                                              &sysctl__debug_phxfb_dcn_pg, &sysctl__debug_phxfb_hdmi,
+                                              &sysctl__debug_phxfb_zerocopy, &sysctl__debug_phxfb_zc_state,
+                                              &sysctl__debug_phxfb_zc_flips, &sysctl__debug_phxfb_zc_fallbacks,
+                                              &sysctl__debug_phxfb_zc_slot_maps, &sysctl__debug_phxfb_zc_flip_us,
+                                              &sysctl__debug_phxfb_zc_flip_us_sum, &sysctl__debug_phxfb_zc_pte_lo,
+                                              &sysctl__debug_phxfb_zc_pte_hi, &sysctl__debug_phxfb_zc_mmhub };
 
 // The panel's backlight is the display block's PWM (DCN 3.1.4 PWRSEQ0, segment 2 base 0x34c0): ACPI's _BCM only asks the
 // GPU driver through ATIF (AFN7), and the firmware leaves the PWM on at full duty (period 4000, 12 bits). It is set as
@@ -176,6 +213,40 @@ private:
     IOLock *fDrrLock = nullptr;
     bool fBoostSaved = false, fMsaIgnoreSet = false;
     uint32_t fOrigDtoPhase = 0, fOrigDtoModulo = 0, fOrigDppParam = 0, fOrigDppCtrl = 0;
+
+    // DCN 3.1.4 Zero-Copy flat GART state (strictly guarded by fZcLock; never nested with fDrrLock)
+    static constexpr uint64_t kDcnGartVa         = 0x7FFF00000000ull;
+    static constexpr uint32_t kDcnGartSlots      = 4u;
+    static constexpr uint64_t kDcnGartSlotBytes  = 0x02000000ull; // 32 MiB per slot (8192 pages)
+    static constexpr uint32_t kDcnGartSlotPages  = 8192u;
+    static constexpr uint64_t kDcnGartTotalBytes = kDcnGartSlots * kDcnGartSlotBytes; // 128 MiB
+    static constexpr uint32_t kDcnGartTotalPages = kDcnGartSlots * kDcnGartSlotPages; // 32768 PTEs
+    static constexpr uint64_t kDcnGartPtOff      = 0x05000000ull; // 80 MiB into VRAM (above 64..80M fw_buf, below 128M TMR)
+    static constexpr uint64_t kDcnGartPtBytes    = kDcnGartTotalPages * 8ull;         // 256 KiB
+    static constexpr uint64_t kDcnGartScratchOff = kDcnGartPtOff + kDcnGartPtBytes;   // 4 KiB dummy page
+    static constexpr uint32_t kHubpStride        = 0xDCu;
+    static constexpr uint32_t kDppStride         = 0x16Bu;
+
+    struct ZcSlot {
+        bool used = false;
+        uint32_t surfId = 0;
+        OSObject *surf = nullptr;
+        IOMemoryDescriptor *md = nullptr;
+        uint64_t bytes = 0;
+        uint64_t lastSeq = 0;
+    };
+    IOLock *fZcLock = nullptr;
+    thread_call_t fZcRevertCall = nullptr;
+    IOMemoryMap *fZcPtMap = nullptr;
+    uint64_t fZcFbPhys = 0, fZcFbMcBase = 0, fZcFbSize = 0, fZcAperPhys = 0, fZcAperLen = 0;
+    bool fZcHwReady = false, fZcFlipped = false, fZcSavedOrig = false, fZcResumeOnWake = false;
+    bool fZcPipeAptInit[2] = { false, false };
+    uint32_t fZcOrigSurfCfg[2] = { 8u, 8u };
+    uint32_t fZcOrigDppFmt[2]  = { 8u, 8u };
+    uint32_t fZcOrigPitch[2]   = { 0u, 0u };
+    int fZcCurSlot = -1, fZcPrevSlot = -1;
+    uint64_t fZcSeq = 0;
+    ZcSlot fZcSlots[kDcnGartSlots] = {};
     uint8_t fOrigDpcd107 = 0x10;
     phx::PanelTiming fPanelTiming = {};
     bool fPanelTimingValid = false;
@@ -730,6 +801,496 @@ public:
         return kIOReturnSuccess;
     }
 
+    // ---- DCN 3.1.4 Zero-Copy Flat GART Engine (Track P1) -----------------------------------------------
+private:
+    static inline uint64_t zcSlotVa(uint32_t slot) {
+        return kDcnGartVa + (uint64_t)slot * kDcnGartSlotBytes;
+    }
+
+    bool zcReadBringupLayoutLocked() {
+        if (fZcFbPhys && fZcFbMcBase && fZcFbSize && fZcAperPhys && fZcAperLen) return true;
+        if (!fPCI) return false;
+        OSIterator *it = fPCI->getChildIterator(gIOServicePlane);
+        if (!it) return false;
+        while (OSObject *o = it->getNextObject()) {
+            IORegistryEntry *e = OSDynamicCast(IORegistryEntry, o);
+            if (!e) continue;
+            OSNumber *nPhys = OSDynamicCast(OSNumber, e->getProperty("phx-fb-phys"));
+            OSNumber *nMc   = OSDynamicCast(OSNumber, e->getProperty("phx-fb-mc-base"));
+            OSNumber *nSz   = OSDynamicCast(OSNumber, e->getProperty("phx-fb-size"));
+            OSNumber *nAp   = OSDynamicCast(OSNumber, e->getProperty("phx-fb-aper-phys"));
+            OSNumber *nAl   = OSDynamicCast(OSNumber, e->getProperty("phx-fb-aper-len"));
+            if (nPhys && nMc && nSz && nAp && nAl) {
+                fZcFbPhys   = nPhys->unsigned64BitValue();
+                fZcFbMcBase = nMc->unsigned64BitValue();
+                fZcFbSize   = nSz->unsigned64BitValue();
+                fZcAperPhys = nAp->unsigned64BitValue();
+                fZcAperLen  = nAl->unsigned64BitValue();
+                break;
+            }
+        }
+        it->release();
+        return fZcFbPhys && fZcFbMcBase && fZcFbSize && fZcAperPhys && fZcAperLen;
+    }
+
+    void zcHdpFlushLocked(volatile uint32_t *r) const {
+        __asm__ __volatile__("sfence" ::: "memory");
+        if (fZcPtMap) (void)*(const volatile uint32_t *)fZcPtMap->getVirtualAddress();
+        const uint32_t byteOff = r[0x0E4Du]; // NBIF regBIF_BX0_REMAP_HDP_MEM_FLUSH_CNTL
+        if (byteOff && (byteOff & 3u) == 0u && byteOff < fMmio->getLength())
+            r[byteOff / 4u] = 0u;
+    }
+
+    bool zcProgramVmidLocked(volatile uint32_t *r, uint32_t baseReg, uint64_t ptPhys) const {
+        // Exact Linux dcn20_vmid_setup: START, END, CNTL(depth=0, block_size=0), BASE_HI, BASE_LO(|1) LAST, poll bit 0.
+        const uint64_t startPg = kDcnGartVa >> 12;
+        const uint64_t endPg   = (kDcnGartVa + kDcnGartTotalBytes - 1ull) >> 12;
+        r[baseReg + 3u] = (uint32_t)((startPg >> 32) & 0xFu);   // START_HI32
+        r[baseReg + 4u] = (uint32_t)(startPg & 0xFFFFFFFFu);    // START_LO32
+        r[baseReg + 5u] = (uint32_t)((endPg >> 32) & 0xFu);     // END_HI32
+        r[baseReg + 6u] = (uint32_t)(endPg & 0xFFFFFFFFu);      // END_LO32
+        r[baseReg + 0u] = 0u;                                   // CNTL: depth=0, block_size=0
+        r[baseReg + 1u] = (uint32_t)(ptPhys >> 32);             // BASE_HI32
+        r[baseReg + 2u] = (uint32_t)(ptPhys & 0xFFFFFFFFu) | 1u; // BASE_LO32 (trigger)
+        for (int i = 0; i < 2000; i++) {
+            if (r[baseReg + 2u] & 1u) return true;
+            IODelay(5);
+        }
+        return false;
+    }
+
+    void zcFlushTlbLocked(volatile uint32_t *r) const {
+        zcHdpFlushLocked(r);
+        if (gZcMmhub) {
+            // Exact Linux Phoenix MMHUB eng17 semaphore + VMID0 invalidate (regtrace L5317..L5320).
+            // Safe mid-scanline: invalidates MMHUB L2 and broadcasts L1 TLB invalidation to DCN HUBPREQ
+            // without disturbing active VMID0 START/END registers.
+            for (int i = 0; i < 100; i++) {
+                if (r[0x1A762u] & 1u) break;
+                IODelay(1);
+            }
+            r[0x1A774u] = 0x00F80001u; // MMVM_INVALIDATE_ENG17_REQ: VMID0
+            for (int i = 0; i < 1000; i++) {
+                if (r[0x1A786u] & 1u) break;
+                IODelay(1);
+            }
+            r[0x1A762u] = 0u;          // release eng17 semaphore
+        } else {
+            // Fallback when MMHUB is disabled: re-trigger BASE_LO only (leave START/END/CNTL untouched)
+            const uint64_t ptPhys = fZcFbPhys + kDcnGartPtOff;
+            r[0x3A1Bu] = (uint32_t)(ptPhys & 0xFFFFFFFFu) | 1u;
+            for (int i = 0; i < 2000; i++) { if (r[0x3A1Bu] & 1u) break; IODelay(5); }
+            r[0x3A84u] = (uint32_t)(ptPhys & 0xFFFFFFFFu) | 1u;
+            for (int i = 0; i < 2000; i++) { if (r[0x3A84u] & 1u) break; IODelay(5); }
+        }
+    }
+
+    void zcProgramPipeApertureLocked(volatile uint32_t *r, uint32_t pipe) {
+        if (pipe >= 2u) return;
+        const uint32_t hOff = pipe * kHubpStride;
+        r[0x3AF5u + hOff] = (uint32_t)(fZcFbMcBase >> 18);
+        r[0x3AF6u + hOff] = (uint32_t)((fZcFbMcBase + fZcFbSize - 1ull) >> 18);
+        r[0x3B03u + hOff] = 0x00000019u; // ENABLE_L1_TLB=1, SYSTEM_ACCESS_MODE=3
+        fZcPipeAptInit[pipe] = true;
+    }
+
+    bool zcInitHwLocked() {
+        if (fZcHwReady) return true;
+        if (!fMmio || fMmio->getLength() < 0x1A900u * 4u) { gZcState = -1; return false; }
+        if (!zcReadBringupLayoutLocked()) { gZcState = -2; return false; }
+        if (fZcFbSize < 0x08000000ull || fZcAperLen < kDcnGartScratchOff + 4096ull) { gZcState = -3; return false; }
+        if (!fZcPtMap) {
+            if (IODeviceMemory *dm = IODeviceMemory::withRange(fZcAperPhys + kDcnGartPtOff, kDcnGartPtBytes + 4096ull)) {
+                fZcPtMap = dm->map(kIOMapWriteCombineCache);
+                dm->release();
+            }
+            if (!fZcPtMap) { gZcState = -4; return false; }
+        }
+        // Zero 4 KiB scratch page and pre-fill all 32768 PTEs with valid local scratch page
+        volatile uint32_t *scratch = (volatile uint32_t *)(fZcPtMap->getVirtualAddress() + kDcnGartPtBytes);
+        for (uint32_t i = 0; i < 1024u; i++) scratch[i] = 0u;
+        const uint64_t dummyPte = ((fZcFbPhys + kDcnGartScratchOff) & 0x0000FFFFFFFFF000ull) | 0x71ull;
+        volatile uint64_t *pt = (volatile uint64_t *)fZcPtMap->getVirtualAddress();
+        for (uint32_t i = 0; i < kDcnGartTotalPages; i++) pt[i] = dummyPte;
+
+        volatile uint32_t *r = (volatile uint32_t *)fMmio->getVirtualAddress();
+        zcHdpFlushLocked(r);
+
+        // Save original boot HUBP0/1 and DPP0/1 format & pitch once so HOME always restores cleanly
+        const bool odmActive = (r[0x4F8Bu] & 0x3u) != 0u;
+        const uint32_t nPipes = odmActive ? 2u : 1u;
+        if (!fZcSavedOrig) {
+            for (uint32_t p = 0; p < 2u; p++) {
+                const uint32_t hOff = p * kHubpStride, dOff = p * kDppStride;
+                if (p == 0 || odmActive) {
+                    fZcOrigSurfCfg[p] = r[0x3AA5u + hOff];
+                    fZcOrigDppFmt[p]  = r[0x418Fu + dOff];
+                    fZcOrigPitch[p]   = r[0x3AC7u + hOff];
+                } else {
+                    fZcOrigSurfCfg[p] = fZcOrigSurfCfg[0];
+                    fZcOrigDppFmt[p]  = fZcOrigDppFmt[0];
+                    fZcOrigPitch[p]   = fZcOrigPitch[0];
+                }
+            }
+            fZcSavedOrig = true;
+        }
+
+        const uint64_t ptPhys = fZcFbPhys + kDcnGartPtOff;
+        if (gZcMmhub) {
+            // Exact Linux Phoenix MMHUB 3.0.1 flat GART init (regtrace L5155..L5320)
+            const uint64_t startPg = kDcnGartVa >> 12;
+            const uint64_t endPg   = (kDcnGartVa + kDcnGartTotalBytes - 1ull) >> 12;
+            r[0x1A7ABu] = (uint32_t)(ptPhys & 0xFFFFF000u) | 1u;
+            r[0x1A7ACu] = (uint32_t)(ptPhys >> 32);
+            r[0x1A7CBu] = (uint32_t)(startPg & 0xFFFFFFFFu);
+            r[0x1A7CCu] = (uint32_t)((startPg >> 32) & 0xFu);
+            r[0x1A7EBu] = (uint32_t)(endPg & 0xFFFFFFFFu);
+            r[0x1A7ECu] = (uint32_t)((endPg >> 32) & 0xFu);
+            r[0x1A8F0u] = 0u;           // MMMC_VM_AGP_BASE
+            r[0x1A8EFu] = 0x00FFFFFFu;  // MMMC_VM_AGP_BOT (> TOP disables AGP)
+            r[0x1A8EEu] = 0u;           // MMMC_VM_AGP_TOP
+            r[0x1A8F1u] = (uint32_t)(fZcFbMcBase >> 18);
+            r[0x1A8F2u] = (uint32_t)((fZcFbMcBase + fZcFbSize - 1ull) >> 18);
+            r[0x1A8D8u] = (uint32_t)((fZcFbPhys + kDcnGartScratchOff) >> 12);
+            r[0x1A8D9u] = (uint32_t)((fZcFbPhys + kDcnGartScratchOff) >> 44);
+            r[0x1A70Fu] = (uint32_t)((fZcFbPhys + kDcnGartScratchOff) >> 12);
+            r[0x1A710u] = (uint32_t)((fZcFbPhys + kDcnGartScratchOff) >> 44);
+            r[0x1A8F3u] = 0x00001859u;  // MMMC_VM_MX_L1_TLB_CNTL
+            r[0x1A700u] = 0x00080E01u;  // MMVM_L2_CNTL
+            r[0x1A701u] = 0x00000003u;  // MMVM_L2_CNTL2
+            r[0x1A702u] = 0x80130009u;  // MMVM_L2_CNTL3
+            r[0x1A718u] = 0x00000001u;  // MMVM_L2_CNTL4
+            r[0x1A71Eu] = 0x00003FE0u;  // MMVM_L2_CNTL5
+            r[0x1A740u] = 0x00000001u;  // MMVM_CONTEXT0_CNTL (enable, depth 0)
+            r[0x1A7A9u] = 0xFFFFFFFFu;  // MMVM_INVALIDATE_ENG17_ADDR_RANGE_LO32
+            r[0x1A7AAu] = 0x0000001Fu;  // MMVM_INVALIDATE_ENG17_ADDR_RANGE_HI32
+        }
+
+        // DCHUBBUB AGP off (BOT > TOP) & VMID0/VMID15 flat GART (exact Linux hubbub31_init_dchub_sys_ctx)
+        r[0x3938u] = 0x00FFFFFFu; // DCN_VM_AGP_BOT
+        r[0x3939u] = 0u;          // DCN_VM_AGP_TOP
+        r[0x393Au] = 0u;          // DCN_VM_AGP_BASE
+        if (!zcProgramVmidLocked(r, 0x3A19u, ptPhys)) { gZcState = -5; return false; }
+        if (!zcProgramVmidLocked(r, 0x3A82u, ptPhys)) { gZcState = -6; return false; }
+
+        fZcPipeAptInit[0] = fZcPipeAptInit[1] = false;
+        for (uint32_t p = 0; p < nPipes; p++) zcProgramPipeApertureLocked(r, p);
+        zcFlushTlbLocked(r);
+        fZcHwReady = true;
+        PFBLOG("ZC: DCN 3.1.4 GART ready (ptPhys=0x%llx va=0x%llx..+128M odm=%d mmhub=%d)",
+               (unsigned long long)ptPhys, (unsigned long long)kDcnGartVa, odmActive ? 1 : 0, gZcMmhub);
+        return true;
+    }
+
+    static inline uint64_t zcReadEarliestInuse(volatile uint32_t *r, uint32_t pipe) {
+        const uint32_t hOff = pipe * kHubpStride;
+        const uint32_t lo = r[0x3AE5u + hOff];
+        const uint32_t hi = r[0x3AE6u + hOff] & 0xFFFFu;
+        return ((uint64_t)hi << 32) | (uint64_t)lo;
+    }
+
+    bool zcAddrInUseOnAnyPipeLocked(volatile uint32_t *r, uint64_t vaLo, uint64_t vaHi) const {
+        const bool odmActive = (r[0x4F8Bu] & 0x3u) != 0u;
+        const uint32_t nPipes = odmActive ? 2u : 1u;
+        for (uint32_t p = 0; p < nPipes; p++) {
+            const uint64_t cur = zcReadEarliestInuse(r, p);
+            if (cur >= vaLo && cur < vaHi) return true;
+        }
+        return false;
+    }
+
+    void zcProgramFlipLocked(volatile uint32_t *r, uint64_t targetVa, uint32_t pitchPxMinus1,
+                             uint32_t dcnFmt, bool restoreOrig) {
+        const bool odmActive = (r[0x4F8Bu] & 0x3u) != 0u;
+        const uint32_t nPipes = odmActive ? 2u : 1u;
+        for (uint32_t p = 0; p < nPipes; p++) {
+            if (!fZcPipeAptInit[p]) zcProgramPipeApertureLocked(r, p);
+        }
+        // Atomic OTG0 master lock so HUBP0/DPP0 and HUBP1/DPP1 latch on the exact same VBlank
+        r[0x504Au] = r[0x504Au] | 1u;
+        for (uint32_t p = 0; p < nPipes; p++) {
+            const uint32_t hOff = p * kHubpStride;
+            const uint32_t dOff = p * kDppStride;
+            if (restoreOrig && fZcSavedOrig) {
+                r[0x3AA5u + hOff] = fZcOrigSurfCfg[p];
+                r[0x418Fu + dOff] = fZcOrigDppFmt[p];
+                r[0x3AC7u + hOff] = fZcOrigPitch[p];
+            } else {
+                const uint32_t curCfg = r[0x3AA5u + hOff];
+                if ((curCfg & 0x7Fu) != dcnFmt) r[0x3AA5u + hOff] = (curCfg & ~0x7Fu) | dcnFmt;
+                const uint32_t curDpp = r[0x418Fu + dOff];
+                if ((curDpp & 0x7Fu) != dcnFmt) r[0x418Fu + dOff] = (curDpp & ~0x7Fu) | dcnFmt;
+                r[0x3AC7u + hOff] = pitchPxMinus1;
+            }
+            r[0x3ADBu + hOff] = r[0x3ADBu + hOff] & ~1u; // VBlank flip (SURFACE_FLIP_TYPE = 0)
+            r[0x3AC9u + hOff] = 0u;                      // VMID 0
+            // CRITICAL: HIGH before LOW (writing LOW latches!)
+            r[0x3ACBu + hOff] = (uint32_t)(targetVa >> 32);
+            r[0x3ACAu + hOff] = (uint32_t)(targetVa & 0xFFFFFFFFu);
+        }
+        r[0x504Au] = r[0x504Au] & ~1u;
+    }
+
+    bool zcWaitFlipLatchedLocked(volatile uint32_t *r, uint64_t wantVa, unsigned maxMs) const {
+        const bool odmActive = (r[0x4F8Bu] & 0x3u) != 0u;
+        const uint32_t nPipes = odmActive ? 2u : 1u;
+        for (unsigned ms = 0; ms <= maxMs; ms++) {
+            bool allOk = true;
+            for (uint32_t p = 0; p < nPipes; p++) {
+                const uint32_t hOff = p * kHubpStride;
+                const bool pending = (r[0x3ADBu + hOff] & 0x100u) != 0u;
+                const uint64_t inuse = zcReadEarliestInuse(r, p);
+                if (pending || inuse != wantVa) { allOk = false; break; }
+            }
+            if (allOk) return true;
+            if (ms < maxMs) IOSleep(1);
+        }
+        return false;
+    }
+
+    void zcReleaseAllSlotsLocked() {
+        const uint64_t dummyPte = ((fZcFbPhys + kDcnGartScratchOff) & 0x0000FFFFFFFFF000ull) | 0x71ull;
+        volatile uint64_t *pt = fZcPtMap ? (volatile uint64_t *)fZcPtMap->getVirtualAddress() : nullptr;
+        bool clearedAny = false;
+        for (uint32_t i = 0; i < kDcnGartSlots; i++) {
+            ZcSlot &sl = fZcSlots[i];
+            if (!sl.used) continue;
+            if (pt) {
+                const uint32_t baseIdx = i * kDcnGartSlotPages;
+                for (uint32_t p = 0; p < kDcnGartSlotPages; p++) pt[baseIdx + p] = dummyPte;
+            }
+            if (sl.md) { sl.md->complete(); sl.md->release(); sl.md = nullptr; }
+            if (sl.surf) { sl.surf->release(); sl.surf = nullptr; }
+            sl.used = false; sl.surfId = 0; sl.bytes = 0; sl.lastSeq = 0;
+            clearedAny = true;
+        }
+        fZcCurSlot = -1; fZcPrevSlot = -1;
+        if (clearedAny && fMmio && fZcHwReady)
+            zcFlushTlbLocked((volatile uint32_t *)fMmio->getVirtualAddress());
+    }
+
+    void zcReturnHomeLocked(bool releaseSlots) {
+        if (!fMmio) return;
+        volatile uint32_t *r = (volatile uint32_t *)fMmio->getVirtualAddress();
+        bool latched = true;
+        if (fZcFlipped && fZcFbMcBase) {
+            zcProgramFlipLocked(r, fZcFbMcBase, fRowBytes ? (fRowBytes / 4u - 1u) : 0u, 8u, true);
+            latched = zcWaitFlipLatchedLocked(r, fZcFbMcBase, 50u);
+            fZcFlipped = false;
+            PFBLOG("ZC: returned HOME 0x%llx (latched=%d)", (unsigned long long)fZcFbMcBase, latched ? 1 : 0);
+        }
+        // Only release pinned IOSurface descriptors if hardware confirmed HOME (never DMA-after-free)
+        if (releaseSlots && latched) zcReleaseAllSlotsLocked();
+    }
+
+    static void zcRevertWork(thread_call_param_t p0, thread_call_param_t) {
+        PhxAMDFB *me = (PhxAMDFB *)p0;
+        if (!me || me->fStopping || !me->fZcLock) return;
+        IOLockLock(me->fZcLock);
+        const int cur = __atomic_load_n(&gPhxZcMode, __ATOMIC_ACQUIRE);
+        if (cur == 1 || cur == 2) {
+            __atomic_store_n(&gPhxZcMode, 0, __ATOMIC_RELEASE);
+            me->zcReturnHomeLocked(true);
+            PFBLOG("ZC: auto-revert timer completed (was mode %d, flips=%lld)", cur, (long long)gZcFlips);
+        }
+        IOLockUnlock(me->fZcLock);
+    }
+
+public:
+    IOReturn setZeroCopyMode(int mode) {
+        if (mode < 0 || mode > 3) return kIOReturnBadArgument;
+        if (!fZcLock || !fMmio) return kIOReturnNotReady;
+        IOLockLock(fZcLock);
+        fZcResumeOnWake = false;
+        if (fZcRevertCall) thread_call_cancel(fZcRevertCall);
+        if (mode == 0) {
+            __atomic_store_n(&gPhxZcMode, 0, __ATOMIC_RELEASE);
+            zcReturnHomeLocked(true);
+            gZcState = 0;
+            IOLockUnlock(fZcLock);
+            return kIOReturnSuccess;
+        }
+        if (fBlDark) {
+            IOLockUnlock(fZcLock);
+            return kIOReturnNotReady;
+        }
+        if (!zcInitHwLocked()) {
+            __atomic_store_n(&gPhxZcMode, 0, __ATOMIC_RELEASE);
+            IOLockUnlock(fZcLock);
+            return kIOReturnIOError;
+        }
+        volatile uint32_t *r = (volatile uint32_t *)fMmio->getVirtualAddress();
+        if (mode == 1) {
+            // Mode 1: 2 s GART Loopback Self-Test (map boot framebuffer VRAM pages into Slot 0)
+            __atomic_store_n(&gPhxZcMode, 0, __ATOMIC_RELEASE);
+            zcReturnHomeLocked(true);
+            const uint64_t fbBytes = (uint64_t)fRowBytes * (uint64_t)fHeight;
+            const uint32_t fbPages = (uint32_t)((fbBytes + 4095ull) / 4096ull);
+            if (!fbPages || fbPages > kDcnGartSlotPages) {
+                gZcState = -30;
+                IOLockUnlock(fZcLock);
+                return kIOReturnBadArgument;
+            }
+            volatile uint64_t *pt = (volatile uint64_t *)fZcPtMap->getVirtualAddress();
+            for (uint32_t i = 0; i < fbPages; i++)
+                pt[i] = ((fZcFbPhys + (uint64_t)i * 4096ull) & 0x0000FFFFFFFFF000ull) | 0x71ull;
+            zcFlushTlbLocked(r);
+            const uint64_t testVa = zcSlotVa(0);
+            zcProgramFlipLocked(r, testVa, fRowBytes / 4u - 1u, fZcOrigSurfCfg[0] & 0x7Fu, false);
+            if (!zcWaitFlipLatchedLocked(r, testVa, 40u)) {
+                gZcState = -20;
+                zcProgramFlipLocked(r, fZcFbMcBase, fRowBytes / 4u - 1u, 8u, true);
+                (void)zcWaitFlipLatchedLocked(r, fZcFbMcBase, 40u);
+                IOLockUnlock(fZcLock);
+                return kIOReturnTimeout;
+            }
+            fZcFlipped = true;
+            gZcState = 100;
+            __atomic_store_n(&gPhxZcMode, 1, __ATOMIC_RELEASE);
+            if (fZcRevertCall) {
+                uint64_t d; clock_interval_to_deadline(2000u, kMillisecondScale, &d);
+                thread_call_enter_delayed(fZcRevertCall, d);
+            }
+            PFBLOG("ZC: Mode 1 loopback ACK OK on 0x%llx (%u VRAM pages); auto-revert in 2 s",
+                   (unsigned long long)testVa, fbPages);
+            IOLockUnlock(fZcLock);
+            return kIOReturnSuccess;
+        }
+        // Mode 2 (5 s auto-reverting trial) or Mode 3 (continuous)
+        gZcState = (mode == 2) ? 200 : 300;
+        __atomic_store_n(&gPhxZcMode, mode, __ATOMIC_RELEASE);
+        if (mode == 2 && fZcRevertCall) {
+            uint64_t d; clock_interval_to_deadline(5000u, kMillisecondScale, &d);
+            thread_call_enter_delayed(fZcRevertCall, d);
+        }
+        PFBLOG("ZC: Mode %d enabled (%s)", mode, mode == 2 ? "5 s auto-revert trial" : "continuous");
+        IOLockUnlock(fZcLock);
+        return kIOReturnSuccess;
+    }
+
+    int zcFlipSurface(OSObject *surfOwner, uint32_t surfId, IOMemoryDescriptor *md,
+                      uint32_t w, uint32_t h, uint32_t pitch, uint32_t fmt, uint64_t *flipUsOut) {
+        if (!fZcLock || !fMmio || !surfOwner || !md) return -1;
+        const int mode = __atomic_load_n(&gPhxZcMode, __ATOMIC_ACQUIRE);
+        if (mode < 2 || fBlDark) return -2;
+        if (w != fWidth || h != fHeight || pitch < 4u * w || (pitch & 3u) != 0u) { gZcState = -30; return -30; }
+        const uint64_t bytes = (uint64_t)h * (uint64_t)pitch;
+        const uint32_t pages = (uint32_t)((bytes + 4095ull) / 4096ull);
+        if (!pages || pages > kDcnGartSlotPages) { gZcState = -30; return -30; }
+        uint32_t dcnFmt = 0;
+        if (fmt == 0x42475241u) dcnFmt = 8u;       // BGRA -> ARGB8888
+        else if (fmt == 0x6C313072u) dcnFmt = 10u; // l10r -> ARGB2101010
+        else { gZcState = -30; return -30; }
+
+        const uint64_t t0 = mach_absolute_time();
+        IOLockLock(fZcLock);
+        const int curMode = __atomic_load_n(&gPhxZcMode, __ATOMIC_ACQUIRE);
+        if (curMode < 2 || fBlDark) { IOLockUnlock(fZcLock); return -2; }
+        if (!fZcHwReady && !zcInitHwLocked()) { IOLockUnlock(fZcLock); return -3; }
+
+        volatile uint32_t *r = (volatile uint32_t *)fMmio->getVirtualAddress();
+        int slot = -1;
+        for (uint32_t i = 0; i < kDcnGartSlots; i++) {
+            const ZcSlot &sl = fZcSlots[i];
+            if (sl.used && sl.surf == surfOwner && sl.surfId == surfId && sl.md == md && sl.bytes == bytes) {
+                slot = (int)i;
+                break;
+            }
+        }
+        if (slot < 0) {
+            // Find free slot first, else evict LRU slot confirmed not in use by hardware
+            for (uint32_t i = 0; i < kDcnGartSlots; i++) {
+                if (!fZcSlots[i].used) { slot = (int)i; break; }
+            }
+            if (slot < 0) {
+                uint64_t bestSeq = ~0ull;
+                for (uint32_t i = 0; i < kDcnGartSlots; i++) {
+                    if ((int)i == fZcCurSlot || (int)i == fZcPrevSlot) continue;
+                    const uint64_t sva = zcSlotVa(i);
+                    if (zcAddrInUseOnAnyPipeLocked(r, sva, sva + kDcnGartSlotBytes)) continue;
+                    if (fZcSlots[i].lastSeq < bestSeq) { bestSeq = fZcSlots[i].lastSeq; slot = (int)i; }
+                }
+            }
+            if (slot < 0) {
+                gZcState = -32;
+                OSAddAtomic64(1, &gZcFallbacks);
+                IOLockUnlock(fZcLock);
+                return -32;
+            }
+            if (md->prepare() != kIOReturnSuccess) {
+                gZcState = -31;
+                OSAddAtomic64(1, &gZcFallbacks);
+                IOLockUnlock(fZcLock);
+                return -31;
+            }
+            ZcSlot &sl = fZcSlots[slot];
+            if (sl.used) {
+                if (sl.md) { sl.md->complete(); sl.md->release(); sl.md = nullptr; }
+                if (sl.surf) { sl.surf->release(); sl.surf = nullptr; }
+                sl.used = false;
+            }
+            volatile uint64_t *pt = (volatile uint64_t *)fZcPtMap->getVirtualAddress();
+            const uint32_t baseIdx = (uint32_t)slot * kDcnGartSlotPages;
+            const uint64_t sysFlags = ((uint64_t)(uint32_t)gZcPteHi << 32) | (uint64_t)(uint32_t)gZcPteLo;
+            const uint64_t dummyPte = ((fZcFbPhys + kDcnGartScratchOff) & 0x0000FFFFFFFFF000ull) | 0x71ull;
+            uint64_t off = 0;
+            uint32_t pg = 0;
+            bool ok = true;
+            while (pg < pages) {
+                IOByteCount segLen = 0;
+                const addr64_t pa = md->getPhysicalSegment(off, &segLen, kIOMemoryMapperNone);
+                if (!pa || (pa & 4095ull) || segLen < 4096u) { ok = false; break; }
+                uint32_t segPages = (uint32_t)(segLen / 4096u);
+                if (segPages > pages - pg) segPages = pages - pg;
+                for (uint32_t k = 0; k < segPages; k++) {
+                    const uint64_t pagePa = pa + (uint64_t)k * 4096ull;
+                    pt[baseIdx + pg + k] = (pagePa & 0x0000FFFFFFFFF000ull) | sysFlags;
+                }
+                pg += segPages;
+                off += (uint64_t)segPages * 4096ull;
+            }
+            if (!ok) {
+                for (uint32_t k = 0; k < kDcnGartSlotPages; k++) pt[baseIdx + k] = dummyPte;
+                zcFlushTlbLocked(r);
+                md->complete();
+                gZcState = -31;
+                OSAddAtomic64(1, &gZcFallbacks);
+                IOLockUnlock(fZcLock);
+                return -31;
+            }
+            for (uint32_t k = pages; k < kDcnGartSlotPages; k++) pt[baseIdx + k] = dummyPte;
+            zcFlushTlbLocked(r);
+            md->retain();
+            surfOwner->retain();
+            sl.used = true; sl.surfId = surfId; sl.surf = surfOwner; sl.md = md; sl.bytes = bytes;
+            OSAddAtomic64(1, &gZcSlotMaps);
+        }
+        fZcSlots[slot].lastSeq = ++fZcSeq;
+        const uint64_t targetVa = zcSlotVa((uint32_t)slot);
+        zcProgramFlipLocked(r, targetVa, pitch / 4u - 1u, dcnFmt, false);
+        fZcPrevSlot = fZcCurSlot;
+        fZcCurSlot = slot;
+        fZcFlipped = true;
+        gZcState = (curMode == 2) ? 201 : 301;
+        IOLockUnlock(fZcLock);
+
+        uint64_t ns = 0;
+        absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+        const SInt64 us = (SInt64)(ns / 1000ull);
+        gZcFlipUs = us;
+        OSAddAtomic64(us, &gZcFlipUsSum);
+        OSAddAtomic64(1, &gZcFlips);
+        if (flipUsOut) *flipUsOut = (uint64_t)us;
+        return 0;
+    }
+
+    void zcEnsureHome() {
+        if (!fZcLock || !fZcFlipped) return;
+        IOLockLock(fZcLock);
+        if (fZcFlipped) zcReturnHomeLocked(false);
+        IOLockUnlock(fZcLock);
+    }
+
 private:
 
     // The firmware lit the panel at its native refresh, which the VBL timer and the mode must report: they said 60 Hz while
@@ -818,6 +1379,18 @@ public:
     void displayPower(bool on) {
         if (on == !fBlDark) return;
         if (!on) {
+            if (fZcLock) {
+                IOLockLock(fZcLock);
+                const int zm = __atomic_load_n(&gPhxZcMode, __ATOMIC_ACQUIRE);
+                if (fZcRevertCall) thread_call_cancel(fZcRevertCall);
+                if (zm == 3) fZcResumeOnWake = true;
+                __atomic_store_n(&gPhxZcMode, 0, __ATOMIC_RELEASE);
+                zcReturnHomeLocked(true);
+                fZcHwReady = false;
+                fZcPipeAptInit[0] = fZcPipeAptInit[1] = false;
+                gZcState = 0;
+                IOLockUnlock(fZcLock);
+            }
             if (fBacklight) {
                 backlightRead(&fBlSaved);
                 if (!fBlSaved) fBlSaved = kBlMax;
@@ -833,6 +1406,15 @@ public:
         } else {
             fBlDark = false;
             __atomic_store_n(&gPhxBacklightDark, 0, __ATOMIC_RELEASE);
+            if (fZcLock) {
+                IOLockLock(fZcLock);
+                if (fZcResumeOnWake) {
+                    fZcResumeOnWake = false;
+                    gZcState = 300;
+                    __atomic_store_n(&gPhxZcMode, 3, __ATOMIC_RELEASE);
+                }
+                IOLockUnlock(fZcLock);
+            }
             if (gDrrEnable && fDrrLock) {
                 IOLockLock(fDrrLock);
                 if (gDrrEnable) drrApplyTargetLocked(drrActiveTargetMilliHz(), false);
@@ -1570,6 +2152,35 @@ static int phxfb_dcn_pg_sysctl SYSCTL_HANDLER_ARGS
     return gPhxPrimaryFB->setDcnUnusedPg(v != 0) == kIOReturnSuccess ? 0 : EIO;
 }
 
+static int phxfb_zerocopy_sysctl SYSCTL_HANDLER_ARGS
+{
+    int v = __atomic_load_n(&gPhxZcMode, __ATOMIC_ACQUIRE);
+    int err = sysctl_handle_int(oidp, &v, 0, req);
+    if (err || !req->newptr) return err;
+    if (v < 0 || v > 3) return EINVAL;
+    if (!gPhxPrimaryFB) return ENXIO;
+    const IOReturn kr = gPhxPrimaryFB->setZeroCopyMode(v);
+    if (kr == kIOReturnSuccess) return 0;
+    if (kr == kIOReturnBadArgument) return EINVAL;
+    if (kr == kIOReturnTimeout) return ETIMEDOUT;
+    if (kr == kIOReturnNotReady) return EBUSY;
+    return EIO;
+}
+
+int phxZcFlipSurface(IOService *fb, OSObject *surfOwner, uint32_t surfId, IOMemoryDescriptor *md,
+                     uint32_t w, uint32_t h, uint32_t pitch, uint32_t fmt, uint64_t *flipUsOut)
+{
+    PhxAMDFB *primary = gPhxPrimaryFB;
+    if (!primary || fb != primary) return -1;
+    return primary->zcFlipSurface(surfOwner, surfId, md, w, h, pitch, fmt, flipUsOut);
+}
+
+void phxZcEnsureHome(IOService *fb)
+{
+    PhxAMDFB *primary = gPhxPrimaryFB;
+    if (primary && fb == primary) primary->zcEnsureHome();
+}
+
 // The panel's brightness as a display parameter. IOGraphics looks for parameter handlers under the framebuffer, and
 // takes a built-in TFT panel for a backlit one (AppleBacklightDisplay) only while a service named "backlight" exists.
 class PhxBacklight : public IODisplayParameterHandler {
@@ -1750,6 +2361,8 @@ bool PhxAMDFB::start(IOService *provider)
         setProperty("DisplayGammaEntrySize", 1ull, 32);
         setProperty("PhxFBWidth", fWidth, 32); setProperty("PhxFBHeight", fHeight, 32);   // the AGDC's panel timing reads these
         fDrrLock = IOLockAlloc();
+        fZcLock = IOLockAlloc();
+        fZcRevertCall = thread_call_allocate(zcRevertWork, this);
         measureRefresh();
         fBaseMaxMilliHz = fRefreshMilliHz;
         fCurMilliHz = fRefreshMilliHz;
@@ -1794,6 +2407,16 @@ void PhxAMDFB::stop(IOService *provider)
     OSSafeReleaseNULL(fVa);
     poolFree();
     if (fVblTimer) { thread_call_cancel(fVblTimer); while (!thread_call_free(fVblTimer)) { thread_call_cancel(fVblTimer); IOSleep(5); } fVblTimer = nullptr; }
+    if (fZcRevertCall) { thread_call_cancel(fZcRevertCall); while (!thread_call_free(fZcRevertCall)) { thread_call_cancel(fZcRevertCall); IOSleep(5); } fZcRevertCall = nullptr; }
+    if (fZcLock) {
+        IOLockLock(fZcLock);
+        __atomic_store_n(&gPhxZcMode, 0, __ATOMIC_RELEASE);
+        zcReturnHomeLocked(true);
+        OSSafeReleaseNULL(fZcPtMap);
+        IOLockUnlock(fZcLock);
+        IOLockFree(fZcLock);
+        fZcLock = nullptr;
+    }
     __atomic_store_n(&gPhxFrameAbs, 0ull, __ATOMIC_RELEASE);
     if (fDrrLock) {
         if (gDrrEnable) setDrrEnabled(false);

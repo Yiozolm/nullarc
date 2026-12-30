@@ -87,13 +87,20 @@ if [ $M2 = 1 ]; then
     before=$(ls $DR | grep -c '^WindowServer[-_]')
     release
     echo "armed and released at $(date '+%T'); agdc $(sysctl -n debug.phxagdc)"
+    ZC_SET=0
     for ((t = 0; t < 90; t += 5)); do
         sleep 5
+        if [ $ZC_SET = 0 ] && [ ! -e "$G/phxboot-no-zc" ] && [ "$(sysctl -n debug.nvaccel_iop_ok 2>/dev/null || echo 0)" -ge 5 ]; then
+            sysctl -w debug.phxfb_zerocopy=3 >/dev/null 2>&1 && \
+                echo "DCN 3.1.4 zero-copy scanout active (mode 3; kill switch: $G/phxboot-no-zc)" || \
+                echo "WARN: debug.phxfb_zerocopy=3 failed, staying on SSE copy"
+            ZC_SET=1
+        fi
         n=$(( $(ls $DR | grep -c '^WindowServer[-_]') - before ))
         [ $n -ge 3 ] && m2_fail "WindowServer crashed or hung $n times on the 780M"
     done
     pgrep -qx WindowServer || m2_fail "no WindowServer"
-    echo "WindowServer pid $(pgrep -x WindowServer), frames on the panel $(sysctl -n debug.nvaccel_iop_ok)"
+    echo "WindowServer pid $(pgrep -x WindowServer), frames on the panel $(sysctl -n debug.nvaccel_iop_ok), zc_flips $(sysctl -n debug.phxfb_zc_flips 2>/dev/null || echo 0)"
 else
     release
     all_apps " (WindowServer stays on the firmware framebuffer)" ""
