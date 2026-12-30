@@ -23,13 +23,27 @@ if (( FB_PHYS == 0 || FB_MC == 0 || (FB_PHYS & 0xffffff) || (FB_MC & 0xffffff) |
     echo "framebuffer layout cannot contain the 64 MiB TMR at offset 128 MiB" >&2
     exit 1
 fi
+BOOTFB=0
+if grep -q '"phx-bootfb-bytes" =' <<<"$FB_LAYOUT"; then
+    BOOTFB=$(fb_number phx-bootfb-bytes)
+fi
+# PSP ring + cmd + fence (36 KiB): 1 MiB above the boot console's last MiB, never below 17 MiB (Firebat),
+# and below the SDMA/GART/MES structures starting at 32 MiB.
+RING_OFF=$(( ((BOOTFB + 0xFFFFF) & ~0xFFFFF) + 0x100000 ))
+if (( RING_OFF < 0x1100000 )); then
+    RING_OFF=0x1100000
+fi
+if (( RING_OFF + 0x9000 > 0x2000000 )); then
+    echo "boot console ($BOOTFB bytes) leaves no room for the PSP ring below 32 MiB: boot a smaller GOP mode" >&2
+    exit 1
+fi
 TOC_MC=$((FB_MC + 0x4000000))
 TMR_MC=$((FB_MC + 0x8000000))
 TMR_PHYS=$((FB_PHYS + 0x8000000))
 echo "== watchdog: reboot in 3 min unless cancelled =="
 WATCHDOG_PID=$($SUDO bash -c 'nohup shutdown -r +3 </dev/null >/dev/null 2>&1 & echo $!')
 P psp destroy >/dev/null 2>&1 || true
-P psp create 0x1100000 >/dev/null
+P psp create "$(printf '0x%x' "$RING_OFF")" >/dev/null
 P stage ~/gpu/fw/psp_13_0_4_toc.bin 256 2304 0x0 >/dev/null
 P raw 0x20 "$((TOC_MC & 0xffffffff))" "$((TOC_MC >> 32))" 0x900 0 0 0 >/dev/null
 P raw 0x5 "$((TMR_MC & 0xffffffff))" "$((TMR_MC >> 32))" 0x4000000 0x2 \

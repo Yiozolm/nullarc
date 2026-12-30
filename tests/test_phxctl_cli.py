@@ -31,6 +31,35 @@ static inline kern_return_t IOServiceOpen(io_service_t svc, unsigned task, unsig
 }
 static inline int IOObjectRelease(unsigned obj) { (void)obj; return 0; }
 static inline int IOServiceClose(unsigned obj) { (void)obj; return 0; }
+typedef const void *CFTypeRef;
+typedef const void *CFAllocatorRef;
+typedef const char *CFStringRef;
+typedef struct { int64_t val; } fake_cf_num_t;
+typedef const fake_cf_num_t *CFNumberRef;
+typedef unsigned long CFTypeID;
+#define kCFAllocatorDefault NULL
+#define kCFStringEncodingUTF8 0
+#define kCFNumberSInt64Type 4
+static inline CFStringRef CFStringCreateWithCString(CFAllocatorRef a, const char *s, unsigned e) {
+    (void)a; (void)e; return s;
+}
+static inline CFTypeID CFNumberGetTypeID(void) { return 1; }
+static inline CFTypeID CFGetTypeID(CFTypeRef v) { return v ? 1 : 0; }
+static inline int CFNumberGetValue(CFNumberRef n, int t, void *out) {
+    (void)t; if (!n || !out) return 0; *(int64_t *)out = n->val; return 1;
+}
+static inline void CFRelease(CFTypeRef v) { (void)v; }
+static inline CFTypeRef IORegistryEntryCreateCFProperty(io_service_t svc, CFStringRef key, CFAllocatorRef a, unsigned o) {
+    (void)svc; (void)a; (void)o;
+    static fake_cf_num_t num;
+    const char *env = NULL;
+    if (!strcmp(key, "phx-fb-mc-base")) env = getenv("FAKE_FB_MC");
+    else if (!strcmp(key, "phx-fb-phys")) env = getenv("FAKE_FB_PA");
+    else if (!strcmp(key, "phx-fb-size")) env = getenv("FAKE_FB_SIZE");
+    if (!env) return NULL;
+    num.val = strtoll(env, NULL, 0);
+    return &num;
+}
 static unsigned fake_seq;
 static inline int event(unsigned sel, const uint64_t *in, unsigned ni, size_t bytes) {
     const char *path = getenv("IO_EVENTS");
@@ -232,6 +261,21 @@ class TransportCLI(unittest.TestCase):
         result, calls = self.run_cli('mesboot', ['mes'], FAIL_SEL='108')
         self.assertEqual(result.returncode, 1)
         self.assertEqual([call[0] for call in calls], [0, 108])
+
+    def test_mesboot_uses_vram_layout_from_ioreg(self):
+        mc, pa, size = 0x8000000000, 0x17E0000000, 0x20000000
+        result, calls = self.run_cli('mesboot', ['gart'],
+                                     FAKE_FB_MC=hex(mc), FAKE_FB_PA=hex(pa), FAKE_FB_SIZE=hex(size))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        writes = {c[2]: c[3] for c in calls if c[0] == 108}
+        self.assertEqual(writes[0x1260 + 0x167d], mc >> 18)
+        self.assertEqual(writes[0x1260 + 0x167e], (mc + size - 1) >> 18)
+        self.assertEqual(writes[0x1260 + 0x15a8], ((pa + 0xF9F000) >> 12) & 0xffffffff)
+        self.assertEqual(writes[0x1260 + 0x15cb], ((pa + 0xF9F000) >> 12) & 0xffffffff)
+        result, calls = self.run_cli('mesboot', ['gart'], FAKE_FB_SIZE=hex(0x4000000))
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('smaller than the 128 MiB GART window', result.stderr)
+        self.assertEqual([call[0] for call in calls], [0])
 
     def test_unfinished_queues_are_not_adopted(self):
         cases = [(['sched'], {'MESBOOT_CS':'1', 'ADOPT':'1', 'MES_TIMEOUT':'1'}),

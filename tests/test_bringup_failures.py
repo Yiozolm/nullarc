@@ -105,6 +105,26 @@ class BringupFailureTest(unittest.TestCase):
                 self.assertNotEqual(rc, 0)
                 self.assertFalse(any(name in ('phxctl', 'shutdown', 'kill') for name,args in events))
 
+    def test_psp_ring_offset_respects_boot_console_size(self):
+        base_layout = {'phx-fb-phys': 0x17E0000000, 'phx-fb-mc-base': 0x8000000000,
+                       'phx-fb-size': 0x20000000, 'phx-fb-aper-len': 0x10000000}
+        for console_bytes, expected_ring in ((None, 0x1100000), (2560 * 1600 * 4, 0x1100000),
+                                             (3200 * 2000 * 4, 0x1a00000)):
+            layout = dict(base_layout)
+            if console_bytes is not None:
+                layout['phx-bootfb-bytes'] = console_bytes
+            with self.subTest(console_bytes=console_bytes):
+                rc, events, _ = self.run_script('bringup5.sh', layout=layout)
+                self.assertEqual(rc, 0)
+                creates = [int(args[2], 0) for name, args in events
+                           if name == 'phxctl' and args[:2] == ['psp', 'create']]
+                self.assertEqual(creates, [expected_ring])
+        for bad_console in (31 * 1024 * 1024, 'bad', -1):
+            with self.subTest(bad_console=bad_console):
+                rc, events, _ = self.run_script('bringup5.sh', layout=dict(base_layout, **{'phx-bootfb-bytes': bad_console}))
+                self.assertNotEqual(rc, 0)
+                self.assertFalse(any(name in ('phxctl', 'shutdown', 'kill') for name, args in events))
+
     def test_create_failure_aborts_before_firmware(self):
         rc, events, _ = self.run_script('bringup5.sh', 'phxctl psp create')
         self.assertEqual(rc,7)

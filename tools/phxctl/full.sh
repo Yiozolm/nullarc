@@ -4,7 +4,7 @@
 # Run as root (phxboot) or as a user with sudo. A reboot is armed for 4 minutes in case the GPU hangs the bus.
 set -eo pipefail
 SUDO=""; [ "$(id -u)" = 0 ] || SUDO=sudo
-bash ~/gpu/bringup5.sh >/dev/null 2>&1
+bash ~/gpu/bringup5.sh >/dev/null
 WATCHDOG_PID=$($SUDO bash -c 'nohup shutdown -r +4 </dev/null >/dev/null 2>&1 & echo $!')
 $SUDO ~/gpu/phxctl/phxctl wreg 0xDE0 1 | tail -1
 $SUDO ~/gpu/phxctl/phxctl wreg 0xA802 0 | tail -1
