@@ -133,6 +133,8 @@ class TransportCLI(unittest.TestCase):
         headers = cls.base / 'IOKit'
         headers.mkdir()
         (headers / 'IOKitLib.h').write_text(IOKIT)
+        (cls.base / 'CoreFoundation').mkdir()   # macOS: the fake above replaces the real CoreFoundation too
+        (cls.base / 'CoreFoundation' / 'CoreFoundation.h').write_text('')
         compiler = shutil.which('clang') or shutil.which('cc')
         if not compiler:
             raise RuntimeError('C compiler required for CLI regression tests')
@@ -276,6 +278,13 @@ class TransportCLI(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertIn('smaller than the 128 MiB GART window', result.stderr)
         self.assertEqual([call[0] for call in calls], [0])
+
+    def test_mesboot_clears_the_queue_write_pointer(self):
+        # CP_HQD_PQ_WPTR_LO/HI are seg0 + 0x1fdf/0x1fe0 = 0x323f/0x3240; the base used to be added twice (0x449f, a display register)
+        _, calls = self.run_cli('mesboot', ['kiqsched'])
+        writes = [c[2:] for c in calls if c[0] == 108]
+        self.assertEqual([w for w in writes if w[0] in (0x323f, 0x3240)], [[0x323f, 0], [0x3240, 0]] * 2)
+        self.assertFalse([w for w in writes if 0x34c0 <= w[0] < 0xa000])
 
     def test_unfinished_queues_are_not_adopted(self):
         cases = [(['sched'], {'MESBOOT_CS':'1', 'ADOPT':'1', 'MES_TIMEOUT':'1'}),
