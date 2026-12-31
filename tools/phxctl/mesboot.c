@@ -130,6 +130,7 @@ static int read_layout(void)
 #define SCH_MQD  0x2512000ull
 #define SCH_EOP  0x2513000ull
 #define TESTBUF  0x2520000ull
+#define GFX_DB   0x116u                  // graphics doorbell (dword), first one above the compute range
 
 static int env_on(const char *n) { const char *v = getenv(n); return v && *v && *v != '0'; }
 static int use_mc;
@@ -190,8 +191,40 @@ static void grbm_select(uint32_t me, uint32_t pipe, uint32_t queue, uint32_t vmi
 {
    wr(SEG1(0x900), pipe | (me << 2) | (vmid << 4) | (queue << 8));
 }
+// Which bring-up step leaves the command processor busy? GRBM_STATUS.GUI_ACTIVE stayed 1 on an idle GPU (Linux: 0) until both doorbell
+// ranges were set, see mes_start(). Off unless STAGE_FLAG exists; only reads registers. Columns: bits always set / bits ever set.
+#ifndef STAGE_FLAG
+#define STAGE_FLAG "/Users/Shared/gpu/phxboot-stages"
+#define STAGE_LOG  "/var/log/phxstages.log"
+#endif
+static void stage(const char *what)
+{
+   static int on = -1;
+   if (on < 0) on = access(STAGE_FLAG, F_OK) == 0;
+   if (!on) return;
+   static const uint32_t reg[4] = {SEG0(0x0da4), SEG0(0x0da2), SEG0(0x0e27), SEG0(0x0e28)};   // GRBM_STATUS, GRBM_STATUS2, CP_CPF_STATUS, CP_CPF_BUSY_STAT
+   uint32_t always[4] = {~0u, ~0u, ~0u, ~0u}, ever[4] = {0};
+   usleep(20000);                                            // let the step settle
+   for (int n = 0; n < 20; n++) {
+      for (int i = 0; i < 4; i++) { uint32_t v = rd(reg[i]); always[i] &= v; ever[i] |= v; }
+      usleep(500);
+   }
+   const uint32_t rptr = rd(SEG0(0x0f60)), wptr = rd(SEG0(0x1df4)), bell = rd(SEG0(0x1e8d));   // CP_RB0_RPTR, CP_RB0_WPTR, CP_RB_DOORBELL_CONTROL
+   FILE *f = fopen(STAGE_LOG, "a");
+   if (!f) return;
+   if (!strncmp(what, "----", 4)) fprintf(f, "doorbell ranges before: gfx 0x%x..0x%x compute 0x%x..0x%x\n",
+                                          rd(SEG0(0x1dfa)), rd(SEG0(0x1dfb)), rd(SEG0(0x1dfc)), rd(SEG0(0x1dfd)));
+   fprintf(f, "%-24s GRBM %08x/%08x GRBM2 %08x/%08x CPF %08x/%08x CPF_BUSY %08x/%08x ring %u:%u doorbell %08x\n", what,
+           always[0], ever[0], always[1], ever[1], always[2], ever[2], always[3], ever[3], rptr, wptr, bell);
+   fclose(f);
+}
 static void mes_start(void)
 {
+   // Doorbell ranges before any queue exists, graphics and compute apart (Linux gfx_v11_0_cp_set_doorbell_range). With only the graphics range
+   // set, the first graphics doorbell also lay in the compute side's default range, where no queue owns it.
+   printf("mes: doorbell ranges were gfx 0x%x..0x%x compute 0x%x..0x%x\n", rd(SEG0(0x1dfa)), rd(SEG0(0x1dfb)), rd(SEG0(0x1dfc)), rd(SEG0(0x1dfd)));
+   wr(SEG0(0x1dfa), GFX_DB << 2); wr(SEG0(0x1dfb), 0x7f8);   // CP_RB_DOORBELL_RANGE_LOWER/UPPER
+   wr(SEG0(0x1dfc), 0); wr(SEG0(0x1dfd), 0x450);             // CP_MEC_DOORBELL_RANGE_LOWER/UPPER
    // uc start from fw headers: lo=0xF0005000? taken from the header words (same for sched + kiq)
    const uint64_t uc = 0xFFFFFFFFF0005000ull >> 2;
    wr(SEG1(0x2807), (1u << 16) | (1u << 17));                // PIPE0/1 RESET
@@ -204,6 +237,7 @@ static void mes_start(void)
    wr(SEG1(0x2807), (1u << 26) | (1u << 27));                // PIPE0/1 ACTIVE
    usleep(2000);
    printf("mes: CP_MES_CNTL=0x%x\n", rd(SEG1(0x2807)));
+   stage("MES running");
 }
 static void mqd_build(uint64_t mqd, uint64_t ring, uint64_t wb, uint64_t eop, int doorbell, uint32_t db_index)
 {
@@ -399,6 +433,7 @@ static void compute_via_mes(void)
    a.queue_type = MES_QUEUE_TYPE_COMPUTE;
    a.map_legacy_kq = 1;
    if (mes_submit(&a, sizeof(a), offsetof(union MESAPI__ADD_QUEUE, api_status), "ADD_QUEUE(compute, map_legacy_kq)")) return;
+   stage("compute queue mapped");
    wr(SEG1(0x2040), 0xCAFEDEAD);
    vw(CMP_RING + 0, 0xC0017900); vw(CMP_RING + 4, 0x40); vw(CMP_RING + 8, 0xDEADBEEF);
    vw(CMP_RING + 12, 0xC0033700); vw(CMP_RING + 16, 0x00100500);
@@ -410,6 +445,7 @@ static void compute_via_mes(void)
    printf("compute: scratch0=0x%08x (want deadbeef) testbuf=0x%08x (want feedf00d) hqd_active=%u rptr=%u\n", rd(SEG1(0x2040)), vr(TESTBUF), rd(SEG0(0x1fab)), rd(SEG0(0x1fb3)));
    grbm_select(0, 0, 0, 0);
    if (rd(SEG1(0x2040)) != 0xDEADBEEF || vr(TESTBUF) != 0xFEEDF00D) { failed = 1; return; }
+   stage("compute work done");
    if (env_on("ADOPT")) {   // hand the working compute queue to the kext: SUBMIT from RADV goes here from now on
       uint64_t in[6] = {CMP_RING, 1024, CMP_WB, 6 * 4, 8, 0x2550000};
       kern_return_t kr = check_io(IOConnectCallScalarMethod(conn, SEL_DBG_ADOPTQ, in, 6, NULL, NULL), "adopt queue");
@@ -598,6 +634,7 @@ static void vm8_test(void)
 static void sched_test(void)
 {
    sched_init();
+   stage("scheduler queue active");
    union MESAPI_SET_HW_RESOURCES r;
    memset(&r, 0, sizeof(r));
    r.header.type = MES_API_TYPE_SCHEDULER;
@@ -618,6 +655,7 @@ static void sched_test(void)
    r.enable_reg_active_poll = 1; r.enable_level_process_quantum_check = 1;
    r.oversubscription_timer = 50;
    if (mes_submit(&r, sizeof(r), offsetof(union MESAPI_SET_HW_RESOURCES, api_status), "SET_HW_RESOURCES")) return;
+   stage("SET_HW_RESOURCES");
    union MESAPI__QUERY_MES_STATUS q;
    memset(&q, 0, sizeof(q));
    q.header.type = MES_API_TYPE_SCHEDULER;
@@ -664,7 +702,6 @@ static void mec_test(void)
 #define GFX_WB   0x2574000ull            // +0 rptr report, +16 wptr poll
 #define GFX_MQD  0x2575000ull            // v11_gfx_mqd, 2 KiB
 #define GFX_CSB  0x2576000ull            // RLC clear-state buffer (RLC_CSIB_*), as gfx_v11_0_init_csb
-#define GFX_DB   0x116u
 #include "csb_gfx11.h"
 static void gfx_via_mes(void)
 {
@@ -675,7 +712,6 @@ static void gfx_via_mes(void)
    for (unsigned i = 0; i < ncsb; i++) vw(GFX_CSB + i * 4, kCsbGfx11[i]);
    wr(SEG1(0x988), (uint32_t)(MC(GFX_CSB) >> 32)); wr(SEG1(0x987), (uint32_t)MC(GFX_CSB) & 0xfffffffc); wr(SEG1(0x989), ncsb);   // RLC_CSIB_ADDR_HI/LO/LENGTH
    vw(TESTBUF + 0x40, 0);
-   wr(SEG0(0x1dfa), GFX_DB << 2); wr(SEG0(0x1dfb), 0x7f8);           // CP_RB_DOORBELL_RANGE_LOWER/UPPER
    const uint64_t ring = MC(GFX_RING), rb = ring >> 8, rptr = MC(GFX_WB), wpoll = MC(GFX_WB + 16), mqd = MC(GFX_MQD);
    struct { uint32_t off, val; } m[] = {
       {128, (uint32_t)mqd & 0xfffffffc}, {129, (uint32_t)(mqd >> 32)},   // cp_mqd_base_addr
@@ -702,6 +738,7 @@ static void gfx_via_mes(void)
    a.queue_type = MES_QUEUE_TYPE_GFX;
    a.map_legacy_kq = 1;
    if (mes_submit(&a, sizeof(a), offsetof(union MESAPI__ADD_QUEUE, api_status), "ADD_QUEUE(gfx, map_legacy_kq)")) return;
+   stage("graphics queue mapped");
    grbm_select(0, 0, 0, 0);
    printf("gfx hqd after map: active=%u base=0x%x cntl=0x%08x dbctl=0x%08x rptr=%u\n", rd(SEG0(0x1e80)), rd(SEG0(0x1e86)),
           rd(SEG0(0x1e8f)), rd(SEG0(0x1e8d)), rd(SEG0(0x1e88)));
@@ -719,6 +756,7 @@ static void gfx_via_mes(void)
    printf("gfx: scratch1=0x%08x (want deadbeef) testbuf=0x%08x (want 6f7a6f7a) rptr=%u rptr_wb=%u grbm=0x%08x cp_stat=0x%08x\n",
           rd(SEG1(0x2041)), vr(TESTBUF + 0x40), rd(SEG0(0x1e88)), vr(GFX_WB), rd(0x2004), rd(0x21a0));
    if (rd(SEG1(0x2041)) != 0xDEADBEEF || vr(TESTBUF + 0x40) != 0x6F7A6F7A) { failed = 1; return; }
+   stage("graphics work done");
    if (env_on("ADOPT_GFX")) {   // hand the gfx queue to the kext as its second queue
       uint64_t in[6] = {GFX_RING, GFX_RDW, GFX_WB, GFX_DB * 4, w, 0x2580000 | 1};
       kern_return_t kr = check_io(IOConnectCallScalarMethod(conn, SEL_DBG_ADOPTQ, in, 6, NULL, NULL), "adopt queue");
@@ -737,6 +775,7 @@ static void kiq_init_only(void)
    for (int i = 0; i < 32; i++) vw(KIQ_WB + i * 4, 0);
    hqd_program(3, 1, KIQ_MQD, KIQ_RING, KIQ_WB, 0xd8308011, (0x18u << 2) | (1u << 30));
    printf("kiq init: RLC_CP_SCHEDULERS=0x%x\n", rd(SEG1(0x98a)));
+   stage("KIQ active");
 }
 static void kiqreg_test(void)
 {
@@ -798,7 +837,7 @@ int main(int argc, char **argv)
    if (getenv("MESBOOT_MC") && *getenv("MESBOOT_MC") == '1') use_mc = 1;
    if (!strcmp(argv[1], "db") && argc >= 4) { printf("db +0x%llx <- %llu kr=0x%x\n", strtoull(argv[2], NULL, 0), strtoull(argv[3], NULL, 0), db(strtoull(argv[2], NULL, 0), strtoull(argv[3], NULL, 0))); IOServiceClose(conn); return failed; }
    if (!strcmp(argv[1], "dump")) mesdump();
-   if (all || !strcmp(argv[1], "gart")) gart();
+   if (all || !strcmp(argv[1], "gart")) { stage("---- before GART"); gart(); stage("GART on"); }
    if (all || !strcmp(argv[1], "mes")) mes_start();
    if (!strcmp(argv[1], "kiqdb")) { use_db = 1; kiq_test(); }
    if (!strcmp(argv[1], "kiqsched")) { kiq_init_only(); sched_test(); }

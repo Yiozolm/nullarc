@@ -60,7 +60,7 @@ static inline CFTypeRef IORegistryEntryCreateCFProperty(io_service_t svc, CFStri
     num.val = strtoll(env, NULL, 0);
     return &num;
 }
-static unsigned fake_seq;
+static unsigned fake_seq, fake_gfx_wptr;
 static inline int event(unsigned sel, const uint64_t *in, unsigned ni, size_t bytes) {
     const char *path = getenv("IO_EVENTS");
     if (path) {
@@ -92,6 +92,7 @@ static inline kern_return_t IOConnectCallScalarMethod(io_connect_t c, unsigned s
             out[0] = strtoull(status, NULL, 0);
     }
     if (sel == 110 && in[0] == 0x16 * 4) fake_seq++;
+    if (sel == 110 && in[0] == 0x116 * 4) fake_gfx_wptr = in[1];
     return 0;
 }
 static inline kern_return_t IOConnectCallMethod(io_connect_t c, unsigned sel,
@@ -112,6 +113,7 @@ static inline kern_return_t IOConnectCallMethod(io_connect_t c, unsigned sel,
         if (sel == 102 && *sz >= 4) {
             if (in[0] == 0x2511000 + 32 && !getenv("MES_TIMEOUT")) *(uint32_t *)buf = fake_seq;
             if (in[0] == 0x2511000 + 64) *(uint32_t *)buf = 1;
+            if (in[0] == 0x2574000) *(uint32_t *)buf = fake_gfx_wptr;
             if (in[0] == 0x2520000 && !getenv("COMPUTE_TIMEOUT")) *(uint32_t *)buf = 0xFEEDF00D;
             if (in[0] == 0x2520040 && !getenv("GFX_TIMEOUT")) *(uint32_t *)buf = 0x6F7A6F7A;
         }
@@ -140,7 +142,8 @@ class TransportCLI(unittest.TestCase):
             raise RuntimeError('C compiler required for CLI regression tests')
         for name in ('phxctl', 'mesboot', 'phxaux'):
             subprocess.run([compiler, '-std=gnu11', '-O2', '-Wall', '-Wextra',
-                            '-I', str(cls.base), str(ROOT / 'tools/phxctl' / (name + '.c')),
+                            '-I', str(cls.base), '-DSTAGE_FLAG="%s"' % (cls.base / 'stage-flag'),
+                            '-DSTAGE_LOG="%s"' % (cls.base / 'stage.log'), str(ROOT / 'tools/phxctl' / (name + '.c')),
                             '-o', str(cls.base / name)], check=True, capture_output=True, text=True)
         cls.firmware = cls.base / 'fw.bin'
         cls.firmware.write_bytes(bytes(range(256)) * 32)
@@ -262,7 +265,8 @@ class TransportCLI(unittest.TestCase):
     def test_mesboot_stops_after_transport_failure(self):
         result, calls = self.run_cli('mesboot', ['mes'], FAIL_SEL='108')
         self.assertEqual(result.returncode, 1)
-        self.assertEqual([call[0] for call in calls], [0, 108])
+        self.assertEqual([call[0] for call in calls if call[0] != 2], [0, 108])   # reading the old doorbell ranges is fine
+        self.assertEqual(calls[-1][0], 108)
 
     def test_mesboot_uses_vram_layout_from_ioreg(self):
         mc, pa, size = 0x8000000000, 0x17E0000000, 0x20000000
@@ -278,6 +282,35 @@ class TransportCLI(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertIn('smaller than the 128 MiB GART window', result.stderr)
         self.assertEqual([call[0] for call in calls], [0])
+
+    def test_mesboot_stage_report_only_reads(self):
+        env = dict(MESBOOT_CS='1', ADOPT='1', MESBOOT_GFX='1', ADOPT_GFX='1')
+        flag, log = self.base / 'stage-flag', self.base / 'stage.log'
+        steps = ('gart', 'mes', 'kiqsched')
+        plain = [self.run_cli('mesboot', [s], **env) for s in steps]
+        self.assertFalse(log.exists())
+        flag.touch()
+        try:
+            staged = [self.run_cli('mesboot', [s], **env) for s in steps]
+        finally:
+            flag.unlink()
+        self.assertEqual(len(log.read_text().splitlines()), 11)
+        self.assertIn('graphics work done', log.read_text().splitlines()[-1])
+        for step, (a, before), (b, after) in zip(steps, plain, staged):
+            with self.subTest(step=step):
+                self.assertEqual((a.returncode, a.stdout), (0, b.stdout))
+                self.assertEqual([c for c in before if c[0] != 2], [c for c in after if c[0] != 2])
+                self.assertGreater(len(after), len(before))
+
+    def test_mesboot_sets_all_doorbell_ranges_before_the_first_doorbell(self):
+        calls = [c for s in ('gart', 'mes', 'kiqsched') for c in self.run_cli('mesboot', [s], MESBOOT_CS='1', MESBOOT_GFX='1')[1]]
+        first = next(i for i, c in enumerate(calls) if c[0] == 110)
+        ranges = [c[2:] for c in calls if c[0] == 108 and 0x305a <= c[2] <= 0x305d]
+        self.assertEqual(ranges, [[0x305a, 0x458], [0x305b, 0x7f8], [0x305c, 0], [0x305d, 0x450]])
+        self.assertLess(max(i for i, c in enumerate(calls) if c[0] == 108 and 0x305a <= c[2] <= 0x305d), first)
+        for c in calls:   # each doorbell belongs to exactly one side
+            if c[0] == 110:
+                self.assertTrue(c[2] < 0x450 or c[2] == 0x458, c)
 
     def test_mesboot_clears_the_queue_write_pointer(self):
         # CP_HQD_PQ_WPTR_LO/HI are seg0 + 0x1fdf/0x1fe0 = 0x323f/0x3240; the base used to be added twice (0x449f, a display register)
