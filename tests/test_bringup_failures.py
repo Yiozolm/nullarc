@@ -1,35 +1,58 @@
 """Run bring-up scripts with fake GPU commands, watchdog and filesystem paths."""
+import atexit
+import functools
 import json
 import os
 from pathlib import Path
 import subprocess
-import sys
 import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
+# Stands in for every command, by its name; compiled, as a script would start an interpreter some 40 times per run
 FAKE = r'''
-import json,os,sys
-from pathlib import Path
-base=Path(os.environ['BOOT_TEST'])
-name=Path(sys.argv[0]).name
-args=sys.argv[1:]
-with (base/'events').open('a') as f: f.write(json.dumps([name,args])+'\n')
-command=' '.join([name]+args[:2])
-if name=='id': print('0')
-elif name=='ioreg':
-    for key, value in json.loads(os.environ.get('BOOT_FB_LAYOUT','{}')).items():
-        print('    \"'+key+'\" = '+str(value))
-    if os.environ.get('BOOT_M2')=='1':
-        print('class '+ ('PhxAMDFB' if 'PhxAMDFB' in args else 'NMXAccel' if 'NMXAccel' in args else 'IOFramebuffer'))
-    else: print('class IONDRVFramebuffer')
-    print('\"phx-build\" = 34')
-elif name=='phxctl' and args[0]=='vram': print('\nvram+0x%08x: %s' % (int(args[1],0), os.environ['BOOT_TMR']))
-elif name=='phxctl': print('loadfw fw -> kr 0x00000000  status '+os.environ['BOOT_FW_STATUS'] if args[0]=='loadfw' else 'ok')
-elif name=='mesboot': print('compute: ready')
-if command==os.environ.get('BOOT_FAIL') or (name=='phxctl' and args[0]=='loadfw' and os.environ.get('BOOT_FAIL')=='loadfw'): sys.exit(7)
-if name=='kill': sys.exit(int(os.environ.get('KILL_STATUS','0')))
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+static const char *env(const char *name) { const char *v = getenv(name); return v ? v : ""; }
+int main(int argc, char **argv) {
+    const char *name = strrchr(argv[0], '/') ? strrchr(argv[0], '/') + 1 : argv[0], *first = argc > 1 ? argv[1] : "";
+    char path[1024], command[4096];
+    snprintf(path, sizeof(path), "%s/events", env("BOOT_TEST"));
+    char line[65536];   // written at once: the watchdog's shutdown runs in the background
+    int n = snprintf(line, sizeof(line), "[\"%s\", [", name);
+    for (int i = 1; i < argc; i++) n += snprintf(line + n, sizeof(line) - n, "%s\"%s\"", i > 1 ? ", " : "", argv[i]);
+    snprintf(line + n, sizeof(line) - n, "]]\n");
+    FILE *f = fopen(path, "a");
+    if (!f || fputs(line, f) < 0 || fclose(f)) return 99;
+    snprintf(command, sizeof(command), "%s%s%s%s%s", name, argc > 1 ? " " : "", first, argc > 2 ? " " : "", argc > 2 ? argv[2] : "");
+    int accel = 0, amdfb = 0;
+    for (int i = 1; i < argc; i++) { accel |= !strcmp(argv[i], "NMXAccel"); amdfb |= !strcmp(argv[i], "PhxAMDFB"); }
+    const int phxctl = !strcmp(name, "phxctl"), loadfw = phxctl && !strcmp(first, "loadfw");
+    if (!strcmp(name, "id")) puts("0");
+    else if (!strcmp(name, "ioreg")) {
+        fputs(env("BOOT_FB_LAYOUT"), stdout);
+        printf("class %s\n\"phx-build\" = 34\n", strcmp(env("BOOT_M2"), "1") ? "IONDRVFramebuffer" : amdfb ? "PhxAMDFB" : accel ? "NMXAccel" : "IOFramebuffer");
+    } else if (phxctl && !strcmp(first, "vram")) printf("\nvram+0x%08lx: %s\n", strtoul(argv[2], NULL, 0), env("BOOT_TMR"));
+    else if (loadfw) printf("loadfw fw -> kr 0x00000000  status %s\n", env("BOOT_FW_STATUS"));
+    else if (phxctl) puts("ok");
+    else if (!strcmp(name, "mesboot")) puts("compute: ready");
+    fflush(stdout);
+    if (*env("BOOT_FAIL") && (!strcmp(command, env("BOOT_FAIL")) || (loadfw && !strcmp(env("BOOT_FAIL"), "loadfw")))) return 7;
+    return strcmp(name, "kill") ? 0 : atoi(env("KILL_STATUS"));
+}
 '''
+
+
+@functools.lru_cache(maxsize=None)
+def fake_command():
+    tmp = tempfile.TemporaryDirectory()
+    atexit.register(tmp.cleanup)
+    source = Path(tmp.name) / 'fake.c'
+    source.write_text(FAKE)
+    subprocess.run(['cc', '-Wall', '-Wextra', '-Werror', str(source), '-o', str(Path(tmp.name) / 'fake')], check=True)
+    return Path(tmp.name) / 'fake'
 
 
 class BringupFailureTest(unittest.TestCase):
@@ -41,9 +64,7 @@ class BringupFailureTest(unittest.TestCase):
             (gpu / 'phxctl').mkdir(parents=True)
             commands = base / 'bin'
             commands.mkdir()
-            fake = commands / 'fake'
-            fake.write_text('#!' + sys.executable + '\n' + FAKE)
-            fake.chmod(0o755)
+            fake = fake_command()
             for command in ('id','sleep','shutdown','kill','sysctl','sync','nvram','ioreg'):
                 (commands / command).symlink_to(fake)
             for command in ('phxctl','mesboot'):
@@ -67,9 +88,9 @@ class BringupFailureTest(unittest.TestCase):
                                     env=dict(os.environ,PATH=str(commands)+':/usr/bin:/bin',BOOT_TEST=str(base),
                                              BOOT_FAIL=fail,KILL_STATUS=str(kill_status),BOOT_M2=str(int(m2)),
                                              BOOT_TMR=tmr,BOOT_FW_STATUS=fw_status,
-                                             BOOT_FB_LAYOUT=json.dumps(layout if layout is not None else {
+                                             BOOT_FB_LAYOUT=''.join('    "%s" = %s\n' % i for i in (layout if layout is not None else {
                                                  'phx-fb-phys': 0x6A04000000, 'phx-fb-mc-base': 0x8000000000,
-                                                 'phx-fb-size': 0x20000000, 'phx-fb-aper-len': 0x10000000})))
+                                                 'phx-fb-size': 0x20000000, 'phx-fb-aper-len': 0x10000000}).items())))
             events = [json.loads(s) for s in (base/'events').read_text().splitlines()]
             self.output = result.stdout + result.stderr
             return result.returncode, events, (base/'reached').exists()
