@@ -30,7 +30,7 @@
 #include "PhxPendingFences.h"
 #include "PhxRange.h"
 
-#define PHX_KEXT_BUILD 42u
+#define PHX_KEXT_BUILD 43u
 
 // debug.phxbos_flush: how a client's BOs are made coherent around each submission and each completed wait.
 // 2 = clflush every line (the bring-up way), 1 = clflushopt (the same lines, pipelined), 0 = none (the GPU maps system
@@ -81,7 +81,7 @@ static constexpr uint32_t kRegIhRbWptr          = 0x10a0 + 0x0084; // 0x1124
 static constexpr uint32_t kRegIhRbWptrAddrHi    = 0x10a0 + 0x0085; // 0x1125
 static constexpr uint32_t kRegIhRbWptrAddrLo    = 0x10a0 + 0x0086; // 0x1126
 static constexpr uint32_t kRegIhDoorbellRptr    = 0x10a0 + 0x0087; // 0x1127
-static constexpr uint32_t kRegIhCntl            = 0x10a0 + 0x008c; // 0x112c
+static constexpr uint32_t kRegIhRbCntlRing1     = 0x10a0 + 0x008c; // 0x112c
 static constexpr uint32_t kRegIhIntFloodCntl    = 0x10a0 + 0x00d5; // 0x1175
 static constexpr uint32_t kRegIhStormClientList = 0x10a0 + 0x00da; // 0x117a
 static constexpr uint32_t kRegIhMsiStormCtrl    = 0x10a0 + 0x00f1; // 0x1191
@@ -94,6 +94,27 @@ static constexpr uint32_t kCpEopIntMask         = 0x84000000u;     // GENERIC0_I
 // NBIO 7.7 RCC_DOORBELL_APER_EN (base[2] 0xd20 + 0xc0), bit 0: full.sh sets it, a GPU power loss resets it.
 // Outside GC, so it can be read after a wake before knowing whether GC still has power.
 static constexpr uint32_t kRegDoorbellAperEn    = 0x0de0;
+// Clock gating outside GC that Linux turns on for GC 11.0.1 (soc21.c cg_flags) and setCgPgEnabled() does not cover. Bases
+// from the IP discovery dump, offsets and masks from the asic_reg headers, before and after values from the Linux trace
+// (hardware/dumps/firebat_u6c). NBIO's registers lie past the MMIO BAR: byte addresses for NBIO's INDEX2/DATA2 pair.
+static constexpr uint32_t kRegAthubMiscCntl     = 0x0c00 + 0x00d7;   // ATHUB 3.0.1
+static constexpr uint32_t kRegHdpMemPowerCtrl   = 0x0f20 + 0x00d4;   // HDP 5.2.1
+static constexpr uint32_t kRegHdpClkCntl        = 0x0f20 + 0x00d8;
+static constexpr uint32_t kRegIhClkCtrl         = 0x10a0 + 0x00db;   // OSSSYS 6.0.1
+static constexpr uint32_t kRegPcieIndex2        = 0x000e, kRegPcieData2 = 0x000f;   // BIF_BX0
+static constexpr uint32_t kSmnBifCpmControl     = (0x4040000u + 0x420118u) * 4u;    // NBIO 7.7.0, segment 5
+static constexpr uint32_t kSmnBifPcieCntl2      = (0x4040000u + 0x42001cu) * 4u;
+static constexpr uint32_t kSmnBifTxPowerCtrl1   = (0x4040000u + 0x420187u) * 4u;
+static constexpr uint32_t kAthubCgMask          = 0x000000C0u;   // CG_ENABLE | CG_MEM_LS_ENABLE
+static constexpr uint32_t kHdpClkOverrideMask   = 0xFC000000u;   // the six SOFT_OVERRIDE bits, 1 = not gated
+static constexpr uint32_t kHdpMemClkOverrides   = 0x0C000000u;   // ATOMIC_MEM | RC_MEM of them
+static constexpr uint32_t kHdpMemPowerEnMask    = 0x000F000Fu;   // CTRL_EN, LS_EN, DS_EN, SD_EN, for ATOMIC and RC
+static constexpr uint32_t kHdpMemLightSleep     = 0x00030003u;   // CTRL_EN | LS_EN
+static constexpr uint32_t kIhClkOverrideMask    = 0xF8000000u;   // the five SOFT_OVERRIDE bits Linux clears
+static constexpr uint32_t kBifCpmGateMask       = 0x000001E3u;   // LCLK, TXCLK (DYN, LCNT, REGS, PRBS), REFCLK_REGS
+static constexpr uint32_t kBifSlvMemLs          = 0x00010000u;
+static constexpr uint32_t kBifTxMemLs           = 0x00000009u;   // MST_MEM_LS_EN | REPLAY_MEM_LS_EN
+enum : uint32_t { kIpCgAthub = 1u, kIpCgHdp = 2u, kIpCgNbio = 4u, kIpCgIh = 8u, kIpCgAll = 15u };
 
 class PhxBringup;
 static PhxBringup *gPhxBringup = nullptr;
@@ -102,7 +123,14 @@ static int gGfxOffDelayMs = 150;
 static int gGfxOffActive = 0;
 static SInt64 gGfxOffEntries = 0;
 static SInt64 gGfxOffExits = 0;
+static int gGfxOffDrainUs = 0;
+static SInt64 gGfxOffDrainArms = 0;
+static SInt64 gGfxOffUs = 0;
+static SInt64 gGfxOffExitUs = 0;
+static int gGfxOffExitUsMax = 0;
+static SInt64 gIrqEopLost = 0;
 static int gCgPgState = 0;
+static int gIpCg = 0;
 static int gWaitSpinUs = 50;
 static volatile int gFenceIrq = 0;
 static int gIrqState = 0;
@@ -127,6 +155,7 @@ static SInt64 gVmMapUsTotal = 0;
 
 static int phx_gfxoff_sysctl SYSCTL_HANDLER_ARGS;
 static int phx_cgpg_sysctl SYSCTL_HANDLER_ARGS;
+static int phx_ip_cg_sysctl SYSCTL_HANDLER_ARGS;
 static int phx_fence_irq_sysctl SYSCTL_HANDLER_ARGS;
 static int phx_pm_cycle_sysctl SYSCTL_HANDLER_ARGS;
 SYSCTL_PROC(_debug, OID_AUTO, phx_gfxoff, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN,
@@ -143,6 +172,21 @@ SYSCTL_QUAD(_debug, OID_AUTO, phx_gfxoff_exits, CTLFLAG_RD | CTLFLAG_LOCKED, &gG
 SYSCTL_PROC(_debug, OID_AUTO, phx_cgpg, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN,
             NULL, 0, phx_cgpg_sysctl, "I",
             "1 = apply Linux GC 11.0.1 CGCG+CGLS+3D+MGCG+FGCG+RLC_PG_CNTL, 0 = restore defaults");
+SYSCTL_PROC(_debug, OID_AUTO, phx_ip_cg, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN,
+            NULL, 0, phx_ip_cg_sysctl, "I",
+            "clock gating outside GC, a sum of 1 = ATHUB, 2 = HDP, 4 = NBIO, 8 = IH; 0 = as found at boot");
+SYSCTL_INT(_debug, OID_AUTO, phx_gfxoff_drain_us, CTLFLAG_RW | CTLFLAG_LOCKED, &gGfxOffDrainUs, 0,
+           "GFXOFF this many us (500..20000) after the interrupt that empties the queues; 0 = only after phx_gfxoff_delay_ms");
+SYSCTL_QUAD(_debug, OID_AUTO, phx_gfxoff_drain_arms, CTLFLAG_RD | CTLFLAG_LOCKED, &gGfxOffDrainArms,
+            "times an interrupt found the queues empty and shortened the wait for GFXOFF");
+SYSCTL_QUAD(_debug, OID_AUTO, phx_gfxoff_us, CTLFLAG_RD | CTLFLAG_LOCKED, &gGfxOffUs,
+            "total microseconds between AllowGfxOff and the next DisallowGfxOff");
+SYSCTL_QUAD(_debug, OID_AUTO, phx_gfxoff_exit_us, CTLFLAG_RD | CTLFLAG_LOCKED, &gGfxOffExitUs,
+            "total microseconds spent in DisallowGfxOff, which every submission after a GFXOFF waits for");
+SYSCTL_INT(_debug, OID_AUTO, phx_gfxoff_exit_us_max, CTLFLAG_RD | CTLFLAG_LOCKED, &gGfxOffExitUsMax, 0,
+           "longest DisallowGfxOff in microseconds");
+SYSCTL_QUAD(_debug, OID_AUTO, phx_irq_eop_lost, CTLFLAG_RD | CTLFLAG_LOCKED, &gIrqEopLost,
+            "GFXOFF exits that found the EOP interrupt enables cleared and set them again");
 SYSCTL_INT(_debug, OID_AUTO, phx_wait_spin_us, CTLFLAG_RW | CTLFLAG_LOCKED, &gWaitSpinUs, 0,
            "short busy-poll threshold (us) in doWaitSeq before sleeping (0..1000)");
 SYSCTL_PROC(_debug, OID_AUTO, phx_fence_irq, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN,
@@ -269,6 +313,7 @@ public:
     IOReturn cyclePower();
     IOReturn setGfxOffEnabled(bool enable);
     IOReturn setCgPgEnabled(bool enable);
+    IOReturn setIpCg(uint32_t want);
     IOReturn setFenceIrqEnabled(bool enable);
     void waitSleepUs(uint32_t us);
     bool waitForFenceIrq(uint64_t target, uint64_t remainingNs, uint64_t &retiredOut);
@@ -277,6 +322,7 @@ private:
     static bool isGcRegRange(uint32_t first, uint32_t count);
     void gfxOffDisallow();
     void gfxOffAllow();
+    void gfxOffArmDrained();
     static void gfxOffIdleTick(thread_call_param_t self, thread_call_param_t);
     void gfxOffIdleWork();
     void rlcEnterSafeMode() const;
@@ -401,6 +447,14 @@ private:
     thread_call_t gfxOffCall{nullptr};
     int32_t gfxOffRef{0};
     bool gfxOffAllowed{false};
+    uint64_t gfxOffSince{0};   // mach_absolute_time() of the AllowGfxOff in force (gfxOffLock)
+    // debug.phx_ip_cg (gpuLock): what the registers held before the first change, restored field by field
+    bool ipCgSaved{false};
+    uint32_t origAthub{0}, origHdpClk{0}, origHdpMem{0}, origIhClk{0}, origBifCpm{0}, origBifCntl2{0}, origBifTx{0};
+    uint32_t smnRead(uint32_t addr) const;
+    void smnWrite(uint32_t addr, uint32_t value) const;
+    bool ipCgApply(uint32_t ip, bool on);
+    void ipCgOffLocked();
     bool cgPgSaved{false};
     uint32_t origCgtt{0}, origCgcg{0}, origCgcg3d{0}, origPgCntl{0}, origPgDelay3{0};
     uint32_t origWptrPoll{0}, origCpInt{0}, origCpIntRing0{0}, origSdma0Cg{0};
@@ -669,8 +723,10 @@ void PhxBringup::stop(IOService *provider) {
         IOLockUnlock(waitLock);
     }
     if (gpuLock) {
+        gfxOffDisallow();   // for good: ihDisableLocked() writes GC registers, and nothing lets the GPU sleep after this
         IOLockLock(gpuLock);
         ihDisableLocked();
+        ipCgOffLocked();
         IOLockUnlock(gpuLock);
     }
     if (irqSrc) {
@@ -717,6 +773,13 @@ void PhxBringup::stop(IOService *provider) {
         sysctl_unregister_oid(&sysctl__debug_phx_gfxoff_entries);
         sysctl_unregister_oid(&sysctl__debug_phx_gfxoff_exits);
         sysctl_unregister_oid(&sysctl__debug_phx_cgpg);
+        sysctl_unregister_oid(&sysctl__debug_phx_ip_cg);
+        sysctl_unregister_oid(&sysctl__debug_phx_gfxoff_drain_us);
+        sysctl_unregister_oid(&sysctl__debug_phx_gfxoff_drain_arms);
+        sysctl_unregister_oid(&sysctl__debug_phx_gfxoff_us);
+        sysctl_unregister_oid(&sysctl__debug_phx_gfxoff_exit_us);
+        sysctl_unregister_oid(&sysctl__debug_phx_gfxoff_exit_us_max);
+        sysctl_unregister_oid(&sysctl__debug_phx_irq_eop_lost);
         sysctl_unregister_oid(&sysctl__debug_phx_wait_spin_us);
         sysctl_unregister_oid(&sysctl__debug_phx_fence_irq);
         sysctl_unregister_oid(&sysctl__debug_phx_pm_cycle);
@@ -865,6 +928,7 @@ void PhxBringup::pmWakeLocked() {
         gpuLost = true;
         __atomic_store_n(&vmFaulted, true, __ATOMIC_RELEASE);
         fenceIrqOnWake = false;
+        gCgPgState = gIpCg = 0;
     }
     isSleeping = false;
     const bool irq = fenceIrqOnWake;
@@ -929,6 +993,7 @@ void PhxBringup::gfxOffDisallow() {
         if (gfxOffCall)
             thread_call_cancel(gfxOffCall);
         uint32_t resp = 0, after = 0;
+        const uint64_t t0 = mach_absolute_time();
         IOReturn r = smuMessage(PHX_PPSMC_DisallowGfxOff, 0, &resp, &after);
         if (r != kIOReturnSuccess || resp != 1u) {
             IODelay(200);
@@ -940,8 +1005,16 @@ void PhxBringup::gfxOffDisallow() {
             gfxOffAllowed = false;
             gGfxOffActive = 0;
             OSAddAtomic64(1, &gGfxOffExits);
+            uint64_t offNs = 0, exitNs = 0;
+            absolutetime_to_nanoseconds(t0 - gfxOffSince, &offNs);
+            absolutetime_to_nanoseconds(mach_absolute_time() - t0, &exitNs);
+            OSAddAtomic64(static_cast<SInt64>(offNs / 1000u), &gGfxOffUs);
+            OSAddAtomic64(static_cast<SInt64>(exitNs / 1000u), &gGfxOffExitUs);
+            if (exitNs / 1000u > static_cast<uint64_t>(gGfxOffExitUsMax))
+                gGfxOffExitUsMax = static_cast<int>(exitNs / 1000u);
             if (__atomic_load_n(&gFenceIrq, __ATOMIC_ACQUIRE) && mmio) {
                 if ((rreg(kRegCpIntCntlRing0) & kCpEopIntMask) != kCpEopIntMask) {
+                    OSAddAtomic64(1, &gIrqEopLost);
                     wreg(kRegCpIntCntl, rreg(kRegCpIntCntl) | kCpEopIntMask);
                     wreg(kRegCpIntCntlRing0, rreg(kRegCpIntCntlRing0) | kCpEopIntMask);
                     wreg(kRegCpMe1Pipe0IntCntl, rreg(kRegCpMe1Pipe0IntCntl) | kCpEopIntMask);
@@ -970,6 +1043,31 @@ void PhxBringup::gfxOffAllow() {
         uint64_t d = 0;
         clock_interval_to_deadline(static_cast<uint32_t>(delayMs), kMillisecondScale, &d);
         thread_call_enter_delayed(gfxOffCall, d);
+    }
+    IOLockUnlock(gfxOffLock);
+}
+
+// From the fence interrupt's work loop: once both queues are empty, GFXOFF need not wait out phx_gfxoff_delay_ms, which
+// steady 30-60 Hz drawing restarts before it ever ends. Only moves the timer up: gfxOffIdleWork() checks everything again.
+// It never waits for a lock, as the next fence wakeup comes from this thread; whoever holds one is submitting anyway.
+void PhxBringup::gfxOffArmDrained() {
+    int us = gGfxOffDrainUs;
+    if (us <= 0 || !__atomic_load_n(&gGfxOffEnable, __ATOMIC_ACQUIRE) || !gpuLock || !gfxOffLock || !IOLockTryLock(gpuLock))
+        return;
+    const bool drained = !isSleeping && gpuReady() && gpuRetiredLocked() >= gSeq;
+    IOLockUnlock(gpuLock);
+    if (!drained || !IOLockTryLock(gfxOffLock))
+        return;
+    if (gfxOffRef == 0 && !gfxOffAllowed && __atomic_load_n(&gGfxOffEnable, __ATOMIC_ACQUIRE) && !isSleeping &&
+        !isStopped() && gfxOffCall) {
+        if (us < 500)
+            us = 500;
+        else if (us > 20000)
+            us = 20000;
+        uint64_t d = 0;
+        clock_interval_to_deadline(static_cast<uint32_t>(us), kMicrosecondScale, &d);
+        thread_call_enter_delayed(gfxOffCall, d);
+        OSAddAtomic64(1, &gGfxOffDrainArms);
     }
     IOLockUnlock(gfxOffLock);
 }
@@ -1016,6 +1114,7 @@ void PhxBringup::gfxOffIdleWork() {
         uint32_t resp = 0, after = 0;
         if (smuMessage(PHX_PPSMC_AllowGfxOff, 0, &resp, &after) == kIOReturnSuccess && resp == 1u) {
             gfxOffAllowed = true;
+            gfxOffSince = mach_absolute_time();
             gGfxOffActive = 1;
             OSAddAtomic64(1, &gGfxOffEntries);
         } else {
@@ -1106,6 +1205,127 @@ IOReturn PhxBringup::setCgPgEnabled(bool enable) {
     return kIOReturnSuccess;
 }
 
+// amdgpu_device_indirect_rreg/wreg. The index register is shared state: only under gpuLock.
+uint32_t PhxBringup::smnRead(uint32_t addr) const {
+    wreg(kRegPcieIndex2, addr);
+    (void)rreg(kRegPcieIndex2);
+    return rreg(kRegPcieData2);
+}
+
+void PhxBringup::smnWrite(uint32_t addr, uint32_t value) const {
+    wreg(kRegPcieIndex2, addr);
+    (void)rreg(kRegPcieIndex2);
+    wreg(kRegPcieData2, value);
+    (void)rreg(kRegPcieData2);
+}
+
+// One IP's gates on (Linux's sequence) or back to what they were. False if the registers did not take it; they then hold
+// the old values again.
+bool PhxBringup::ipCgApply(uint32_t ip, bool on) {
+    // only the fields the gating owns are replaced: the rest is live status or belongs to someone else
+    auto put = [](uint32_t now, uint32_t mask, uint32_t fields) { return (now & ~mask) | (fields & mask); };
+    bool ok = true;
+    if (ip == kIpCgAthub) {
+        const uint32_t want = on ? kAthubCgMask : origAthub;
+        wreg(kRegAthubMiscCntl, put(rreg(kRegAthubMiscCntl), kAthubCgMask, want));
+        ok = ((rreg(kRegAthubMiscCntl) ^ want) & kAthubCgMask) == 0;
+    } else if (ip == kIpCgHdp) {
+        // hdp_v5_2: the memory clocks are forced on while the memory power mode changes, and that mode goes through off
+        uint32_t clk = rreg(kRegHdpClkCntl) | kHdpMemClkOverrides;
+        uint32_t mem = rreg(kRegHdpMemPowerCtrl) & ~kHdpMemPowerEnMask;
+        const uint32_t wantMem = on ? kHdpMemLightSleep : origHdpMem, wantClk = on ? 0u : origHdpClk;
+        wreg(kRegHdpClkCntl, clk);
+        wreg(kRegHdpMemPowerCtrl, mem);
+        if (wantMem & kHdpMemPowerEnMask) {
+            mem = put(mem, kHdpMemPowerEnMask, wantMem);
+            wreg(kRegHdpMemPowerCtrl, mem);
+        }
+        clk = put(clk, kHdpMemClkOverrides, wantClk);
+        wreg(kRegHdpClkCntl, clk);
+        clk = put(clk, kHdpClkOverrideMask, wantClk);
+        wreg(kRegHdpClkCntl, clk);
+        ok = ((rreg(kRegHdpClkCntl) ^ wantClk) & kHdpClkOverrideMask) == 0 &&
+             ((rreg(kRegHdpMemPowerCtrl) ^ wantMem) & kHdpMemPowerEnMask) == 0;
+    } else if (ip == kIpCgNbio) {
+        const struct { uint32_t addr, mask, orig; } regs[3] = {{kSmnBifCpmControl, kBifCpmGateMask, origBifCpm},
+                                                               {kSmnBifPcieCntl2, kBifSlvMemLs, origBifCntl2},
+                                                               {kSmnBifTxPowerCtrl1, kBifTxMemLs, origBifTx}};
+        for (const auto &g : regs) {
+            const uint32_t want = on ? g.mask : g.orig;
+            smnWrite(g.addr, put(smnRead(g.addr), g.mask, want));
+            ok = ok && ((smnRead(g.addr) ^ want) & g.mask) == 0;
+        }
+    } else if (ip == kIpCgIh) {
+        const uint32_t want = on ? 0u : origIhClk;
+        wreg(kRegIhClkCtrl, put(rreg(kRegIhClkCtrl), kIhClkOverrideMask, want));
+        ok = ((rreg(kRegIhClkCtrl) ^ want) & kIhClkOverrideMask) == 0;
+    }
+    if (!ok && on)
+        ipCgApply(ip, false);
+    return ok;
+}
+
+void PhxBringup::ipCgOffLocked() {
+    if (!mmio || !ipCgSaved || !gpuReady())
+        return;
+    for (uint32_t ip = 1; ip <= kIpCgAll; ip <<= 1)
+        if (static_cast<uint32_t>(gIpCg) & ip)
+            ipCgApply(ip, false);
+    gIpCg = 0;
+}
+
+// debug.phx_ip_cg. None of these registers is in GC, but with gpuLock and GFXOFF held off no submission, HDP flush or SMU
+// transition of ours runs in the middle of a change.
+IOReturn PhxBringup::setIpCg(uint32_t want) {
+    if (want & ~kIpCgAll)
+        return kIOReturnBadArgument;
+    if (!mmio || !gpuLock || !gpuReady())
+        return kIOReturnNotReady;
+    IOReturn result = kIOReturnSuccess;
+    gfxOffDisallow();
+    IOLockLock(gpuLock);
+    if (isSleeping) {
+        result = kIOReturnNotReady;
+    } else if (!ipCgSaved) {
+        origAthub = rreg(kRegAthubMiscCntl);
+        origHdpClk = rreg(kRegHdpClkCntl);
+        origHdpMem = rreg(kRegHdpMemPowerCtrl);
+        origIhClk = rreg(kRegIhClkCtrl);
+        origBifCpm = smnRead(kSmnBifCpmControl);
+        origBifCntl2 = smnRead(kSmnBifPcieCntl2);
+        origBifTx = smnRead(kSmnBifTxPowerCtrl1);
+        IOLog("PhxBringup: IP clock gating as found: athub 0x%08x hdp 0x%08x 0x%08x ih 0x%08x nbio 0x%08x 0x%08x 0x%08x\n",
+              origAthub, origHdpClk, origHdpMem, origIhClk, origBifCpm, origBifCntl2, origBifTx);
+        // Registers that are not there read all ones. ATHUB, HDP's delays and NBIO's latencies are never all zero either.
+        bool there = origAthub && origHdpMem && origBifCpm;
+        const uint32_t found[] = {origAthub, origHdpClk, origHdpMem, origIhClk, origBifCpm, origBifCntl2, origBifTx};
+        for (const uint32_t v : found)
+            there = there && v != 0xFFFFFFFFu;
+        if (there)
+            ipCgSaved = true;
+        else
+            result = kIOReturnUnsupported;
+    }
+    for (uint32_t ip = 1; result == kIOReturnSuccess && ip <= kIpCgAll; ip <<= 1) {
+        const bool on = (want & ip) != 0;
+        if (on == ((static_cast<uint32_t>(gIpCg) & ip) != 0))
+            continue;
+        if (ipCgApply(ip, on)) {
+            gIpCg = on ? gIpCg | static_cast<int>(ip) : gIpCg & ~static_cast<int>(ip);
+        } else {
+            IOLog("PhxBringup: clock gating of IP %u did not take, left as found\n", ip);
+            result = kIOReturnIOError;
+        }
+    }
+    if (result == kIOReturnSuccess)
+        IOLog("PhxBringup: IP clock gating mask 0x%x: athub 0x%08x hdp 0x%08x 0x%08x ih 0x%08x nbio 0x%08x 0x%08x 0x%08x\n",
+              static_cast<unsigned>(gIpCg), rreg(kRegAthubMiscCntl), rreg(kRegHdpClkCntl), rreg(kRegHdpMemPowerCtrl),
+              rreg(kRegIhClkCtrl), smnRead(kSmnBifCpmControl), smnRead(kSmnBifPcieCntl2), smnRead(kSmnBifTxPowerCtrl1));
+    IOLockUnlock(gpuLock);
+    gfxOffAllow();
+    return result;
+}
+
 IOReturn PhxBringup::setGfxOffEnabled(bool enable) {
     if (!mmio || !gfxOffLock || !gpuReady())
         return kIOReturnNotReady;
@@ -1187,6 +1407,7 @@ void PhxBringup::ihAction(OSObject *owner, IOInterruptEventSource *, int) {
     __atomic_fetch_add(&me->waitGen, 1u, __ATOMIC_RELEASE);
     IOLockWakeup(me->waitLock, me->waitLock, false);
     IOLockUnlock(me->waitLock);
+    me->gfxOffArmDrained();   // after the waiters
 }
 
 void PhxBringup::ihDisableLocked() {
@@ -1304,7 +1525,7 @@ IOReturn PhxBringup::setFenceIrqEnabled(bool enable) {
     wreg(kRegIhStormClientList, rreg(kRegIhStormClientList) | (1u << 18));
     wreg(kRegIhIntFloodCntl, rreg(kRegIhIntFloodCntl) | (1u << 3));
     wreg(kRegIhMsiStormCtrl, (rreg(kRegIhMsiStormCtrl) & ~0x7u) | 3u);
-    wreg(kRegIhCntl, 0u);
+    wreg(kRegIhRbCntlRing1, 0u); // the second ring stays off
 
     // ih_v6_0_toggle_ring_interrupts(true): RB_ENABLE -> CLEAR overflow -> ENABLE_INTR
     wreg(kRegIhRbCntl, cntl | 0x1u);
@@ -1423,6 +1644,19 @@ static int phx_cgpg_sysctl SYSCTL_HANDLER_ARGS {
     const IOReturn r = me->setCgPgEnabled(v != 0);
     me->endAccess();
     return r == kIOReturnSuccess ? 0 : EIO;
+}
+
+static int phx_ip_cg_sysctl SYSCTL_HANDLER_ARGS {
+    int v = gIpCg;
+    int err = sysctl_handle_int(oidp, &v, 0, req);
+    if (err || !req->newptr)
+        return err;
+    PhxBringup *me = gPhxBringup;
+    if (!me || !me->beginAccess())
+        return ENXIO;
+    const IOReturn r = me->setIpCg(static_cast<uint32_t>(v));
+    me->endAccess();
+    return r == kIOReturnSuccess ? 0 : r == kIOReturnBadArgument ? EINVAL : EIO;
 }
 
 uint32_t PhxBringup::rreg(uint32_t reg) const {
@@ -2576,6 +2810,13 @@ IOReturn PhxBringup::newUserClient(task_t owningTask, void *securityID, UInt32 t
         sysctl_register_oid(&sysctl__debug_phx_gfxoff_entries);
         sysctl_register_oid(&sysctl__debug_phx_gfxoff_exits);
         sysctl_register_oid(&sysctl__debug_phx_cgpg);
+        sysctl_register_oid(&sysctl__debug_phx_ip_cg);
+        sysctl_register_oid(&sysctl__debug_phx_gfxoff_drain_us);
+        sysctl_register_oid(&sysctl__debug_phx_gfxoff_drain_arms);
+        sysctl_register_oid(&sysctl__debug_phx_gfxoff_us);
+        sysctl_register_oid(&sysctl__debug_phx_gfxoff_exit_us);
+        sysctl_register_oid(&sysctl__debug_phx_gfxoff_exit_us_max);
+        sysctl_register_oid(&sysctl__debug_phx_irq_eop_lost);
         sysctl_register_oid(&sysctl__debug_phx_wait_spin_us);
         sysctl_register_oid(&sysctl__debug_phx_fence_irq);
         sysctl_register_oid(&sysctl__debug_phx_pm_cycle);

@@ -59,6 +59,8 @@ test: $(TESTS) test-panel-timing
 	python3 tests/test_native_sysmem.py
 	python3 tests/test_native_submit.py
 	python3 tests/test_native_power.py
+	python3 tests/test_native_gfxoff.py
+	python3 tests/test_native_ip_cg.py
 	python3 tests/test_native_tmr.py
 	python3 tests/test_dcn_unused_pg.py
 	python3 tests/test_surface_keep.py

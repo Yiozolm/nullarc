@@ -40,7 +40,7 @@ unsigned cancels=0;
 void thread_call_cancel(void *) { cancels++; }
 template<class... T> void IOLog(const char *, T...) {}
 volatile int gFenceIrq=0;
-int gIrqState=0, gPmState=1;
+int gIrqState=0, gPmState=1, gCgPgState=1, gIpCg=15;
 volatile SInt32 gPmCycles=0;
 struct IrqSrc { bool on=false; void disable() { on=false; } };
 '''
