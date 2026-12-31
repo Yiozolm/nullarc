@@ -67,7 +67,7 @@ class BringupFailureTest(unittest.TestCase):
             fake = fake_command()
             for command in ('id','sleep','shutdown','kill','sysctl','sync','nvram','ioreg'):
                 (commands / command).symlink_to(fake)
-            for command in ('phxctl','mesboot'):
+            for command in ('phxctl','mesboot','panel-tool'):
                 (gpu / 'phxctl' / command).symlink_to(fake)
             for script in ('bringup5.sh','full.sh'):
                 text = (ROOT / 'tools/phxctl' / script).read_text().replace('~/gpu',str(gpu)).replace('/bin/kill',str(commands/'kill'))
@@ -76,6 +76,7 @@ class BringupFailureTest(unittest.TestCase):
             if name == 'phxboot.sh':
                 text = (ROOT / 'tools/phxctl/phxboot.sh').read_text()
                 text = text.replace('G=/Users/Shared/gpu; export HOME=/Users/Shared','G='+str(gpu))
+                text = text.replace('/usr/local/libexec/redmibook-edp-dsc120',str(gpu/'phxctl/panel-tool'))
                 text = text.replace('/var/log/phxboot.log',str(base/'boot.log'))
                 text = text.replace('/var/db/phxboot.pending',str(base/'pending'))
                 text = text.replace('/Library/GPUBundles/nvmtl-allow.txt',str(base/'allow'))
@@ -309,6 +310,20 @@ class BringupFailureTest(unittest.TestCase):
                 self.assertEqual(rc,0)
                 self.assertFalse(reached)
                 self.assertIn(['shutdown',['-r','now']],events)
+
+    def test_the_panel_is_switched_once(self):
+        by_driver, by_tool = ['-w', 'debug.phxfb_dsc120=1'], ['--mode', 'odm2', '--hz', '120', '--dispclk', '480', '--dcfclk', '200',
+                                                             '--zstates', '0x0600', '--persist', '--recalibrate', '--quiet']
+        for kernel, fail, want in ((False, '', [by_tool]), (True, '', [by_driver]), (True, 'sysctl -w debug.phxfb_dsc120=1', [by_driver, by_tool])):
+            with self.subTest(kernel=kernel, fail=fail):
+                _, events, reached = self.run_script('phxboot.sh', fail, m2=True, arming=True, kernel=kernel)
+                self.assertTrue(reached)
+                panel = [args for name, args in events if name == 'panel-tool' or 'debug.phxfb_dsc120=1' in args]
+                self.assertEqual(panel, want)
+                # before WindowServer is told the panel's refresh rate
+                order = [args[-1] for name, args in events if name in ('sysctl', 'panel-tool')]
+                self.assertLess(order.index(want[-1][-1]), order.index('debug.phxagdc=1'))
+
 
 if __name__ == '__main__':
     unittest.main()

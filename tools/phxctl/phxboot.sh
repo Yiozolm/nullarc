@@ -9,6 +9,7 @@
 G=/Users/Shared/gpu; export HOME=/Users/Shared
 LOG=/var/log/phxboot.log; MARK=/var/db/phxboot.pending; OFF=$G/phxboot-off
 ALLOW=/Library/GPUBundles/nvmtl-allow.txt; DR=/Library/Logs/DiagnosticReports
+PANEL=/usr/local/libexec/redmibook-edp-dsc120
 exec >>"$LOG" 2>&1
 echo "== $(date '+%F %T') phxboot"
 release() { sysctl -w debug.phxfb_hold=0 >/dev/null 2>&1; }
@@ -55,8 +56,8 @@ wait_fb
 M2=0; ioreg -rc PhxAMDFB -d0 | grep -q PhxAMDFB && M2=1
 ioreg -l | grep -q '"phx-build"' || { [ $M2 = 1 ] && m2_fail "PhxBringup not loaded"; echo "PhxBringup not loaded"; exit 0; }
 echo "PhxAMDFB on the panel: $M2"
-# touch /Users/Shared/gpu/phxboot-kernel: PhxBringup brings the GPU up itself, as it does after S4. The flag is away until
-# the boot has gone well, so whatever happens the next one uses the scripts.
+# touch /Users/Shared/gpu/phxboot-kernel: PhxBringup brings the GPU up itself and PhxFB switches the panel to 120 Hz, as
+# they do after S4. The flag is away until the boot has gone well, so whatever happens the next one uses the scripts.
 KERNEL=""
 if [ -e $G/phxboot-kernel ]; then
     KERNEL=1; mv -f $G/phxboot-kernel $G/phxboot-kernel.tried; echo kernel > "$MARK"
@@ -100,10 +101,16 @@ fi
 if [ $M2 = 1 ]; then
     # Enable 48-120 Hz VESA DSC 1.1 + ODM 2:1 BEFORE debug.phxagdc=1 so PhxFB publishes
     # 120 Hz to WindowServer from frame 1 (kill switch: touch /Users/Shared/gpu/phxboot-no-dsc120)
-    if [ -x /usr/local/libexec/redmibook-edp-dsc120 ] && [ ! -e "$G/phxboot-no-dsc120" ]; then
-        /usr/local/libexec/redmibook-edp-dsc120 --mode odm2 --hz 120 --dispclk 480 --dcfclk 200 --zstates 0x0600 --persist --recalibrate --quiet && \
-            echo "48-120 Hz DSC 1.1 + ODM 2:1 active (PhxFB recalibrated)" || \
-            echo "WARN: redmibook-edp-dsc120 failed, staying on GOP 48 Hz"
+    if [ ! -e "$G/phxboot-no-dsc120" ]; then
+        # with phxboot-kernel PhxFB switches the panel itself, as it does after S4
+        if [ -n "$KERNEL" ] && sysctl -w debug.phxfb_dsc120=1 >/dev/null 2>&1; then
+            echo "48-120 Hz DSC 1.1 + ODM 2:1 active (PhxFB, $(sysctl -n debug.phxfb_panel_ms) ms)"
+        elif [ -x "$PANEL" ]; then
+            [ -n "$KERNEL" ] && echo "PhxFB did not switch the panel (step $(sysctl -n debug.phxfb_panel_step 2>/dev/null)), using the tool"
+            "$PANEL" --mode odm2 --hz 120 --dispclk 480 --dcfclk 200 --zstates 0x0600 --persist --recalibrate --quiet && \
+                echo "48-120 Hz DSC 1.1 + ODM 2:1 active (PhxFB recalibrated)" || \
+                echo "WARN: redmibook-edp-dsc120 failed, staying on GOP 48 Hz"
+        fi
     fi
     sysctl -w debug.nvaccelfb=1 >/dev/null || m2_fail "framebuffer preparation failed"; sleep 1
     sysctl -w debug.nvaccel_iop=1 >/dev/null || m2_fail "scanout preparation failed"; sysctl -w debug.nvaccelfb=3 >/dev/null || m2_fail "framebuffer arming failed"; sleep 1
