@@ -40,6 +40,10 @@ gpu_fail() {
 # IONDRV when PhxAMDFB was not armed) before telling which one took it
 wait_fb() { for i in $(seq 1 90); do ioreg -rc IOFramebuffer -d0 | grep -q 'class ' && break; sleep 1; done; }
 if [ -e "$OFF" ]; then echo "kill switch present: nothing to do"; release; exit 0; fi
+if grep -qx kernel "$MARK" 2>/dev/null; then
+    echo "the attempt with the kernel's GPU bring-up did not finish: the scripts do it again"
+    rm -f "$MARK"
+fi
 if [ -e "$MARK" ]; then
     echo "previous attempt did not finish: phxboot and PhxAMDFB off"
     touch "$OFF"; rm -f "$MARK"; nvram -d phxfb-boot; nv_commit; sync
@@ -51,10 +55,22 @@ wait_fb
 M2=0; ioreg -rc PhxAMDFB -d0 | grep -q PhxAMDFB && M2=1
 ioreg -l | grep -q '"phx-build"' || { [ $M2 = 1 ] && m2_fail "PhxBringup not loaded"; echo "PhxBringup not loaded"; exit 0; }
 echo "PhxAMDFB on the panel: $M2"
-touch "$MARK"; sync
+# touch /Users/Shared/gpu/phxboot-kernel: PhxBringup brings the GPU up itself, as it does after S4. The flag is away until
+# the boot has gone well, so whatever happens the next one uses the scripts.
+KERNEL=""
+if [ -e $G/phxboot-kernel ]; then
+    KERNEL=1; mv -f $G/phxboot-kernel $G/phxboot-kernel.tried; echo kernel > "$MARK"
+else
+    touch "$MARK"
+fi
+sync
 apps_only
-UP=$(MC=1 CS=1 ADOPT=1 GFX=1 AG=1 bash $G/full.sh kiqsched); FULL_RC=$?
-grep -E "^compute:|^gfx:|adopt|^bringup5 failed" <<<"$UP"
+UP=$(KERNEL=$KERNEL MC=1 CS=1 ADOPT=1 GFX=1 AG=1 bash $G/full.sh kiqsched); FULL_RC=$?
+grep -E "^compute:|^gfx:|adopt|^bringup5 failed|^gpuboot" <<<"$UP"
+if [ -n "$KERNEL" ] && [ "$FULL_RC" -ne 0 ]; then
+    echo "the kernel's GPU bring-up failed: rebooting into the scripts"
+    rm -f "$MARK"; sync; shutdown -r now; exit 1
+fi
 if grep -q "^bringup5 failed" <<<"$UP" || { [ "$FULL_RC" -ne 0 ] && ! grep -q "adopt gfx queue -> kr 0x0" <<<"$UP"; }; then
     gpu_fail "GPU bring-up failed"
 fi
@@ -125,6 +141,7 @@ else
     all_apps " (WindowServer stays on the firmware framebuffer)" ""
 fi
 [ -e $G/phxboot-m2 ] && nvram phxfb-boot=1 && { nv_commit; echo "PhxAMDFB armed for the next boot"; }
+[ -n "$KERNEL" ] && mv -f $G/phxboot-kernel.tried $G/phxboot-kernel
 rm -f "$MARK"; sync
 echo "done $(date '+%T')"
 

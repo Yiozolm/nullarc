@@ -40,6 +40,33 @@ fi
 TOC_MC=$((FB_MC + 0x4000000))
 TMR_MC=$((FB_MC + 0x8000000))
 TMR_PHYS=$((FB_PHYS + 0x8000000))
+# Every image in loading order: file, offset and size in it, PSP firmware type, place in fw_buf
+FWDIR=~/gpu/fw
+FW=(
+    "$FWDIR/gc_11_0_1_pfp.bin 256 263168 2 0x000000"
+    "$FWDIR/gc_11_0_1_me.bin 256 263168 1 0x100000"
+    "$FWDIR/gc_11_0_1_mec.bin 256 267008 4 0x200000"
+    "$FWDIR/sdma_6_0_1.bin 256 17408 71 0x380000"
+    "$FWDIR/sdma_6_0_1.bin 17664 16896 72 0x3C0000"
+    "$FWDIR/gc_11_0_1_mes_2.bin 256 135648 33 0x400000"
+    "$FWDIR/gc_11_0_1_mes_2.bin 135904 131072 34 0x440000"
+    "$FWDIR/gc_11_0_1_mes1.bin 256 104272 81 0x480000"
+    "$FWDIR/gc_11_0_1_mes1.bin 104528 131072 82 0x4C0000"
+    "$FWDIR/gc_11_0_1_imu.bin 256 66048 68 0x500000"
+    "$FWDIR/gc_11_0_1_imu.bin 66304 66048 69 0x600000"
+    "$FWDIR/gc_11_0_1_rlc.bin 25344 2560 20 0x700000"
+    "$FWDIR/gc_11_0_1_rlc.bin 27904 21104 21 0x720000"
+    "$FWDIR/gc_11_0_1_rlc.bin 49008 66048 26 0x800000"
+    "$FWDIR/gc_11_0_1_rlc.bin 115056 33280 48 0x840000"
+    "$FWDIR/gc_11_0_1_rlc.bin 148336 8704 25 0x880000"
+    "$FWDIR/gc_11_0_1_rlc.bin 256 25088 8 0x300000"
+)
+# A copy of them in the kernel, which brings the GPU up from it by itself after a sleep that cut the power (S4)
+snapshot(){
+    local args=("$FWDIR/psp_13_0_4_toc.bin" 256 2304 0xFFFF 0x0) f
+    for f in "${FW[@]}"; do args+=($f); done
+    P fwsnap "$([ -e /Users/Shared/gpu/phxboot-no-sdma ] && echo 1 || echo 0)" "${args[@]}"
+}
 echo "== watchdog: reboot in 3 min unless cancelled =="
 WATCHDOG_PID=$($SUDO bash -c 'nohup shutdown -r +3 </dev/null >/dev/null 2>&1 & echo $!')
 # For the refusals below only: the PSP has answered and the GPU is untouched beyond it, so no reboot is needed, and one
@@ -49,9 +76,16 @@ refuse(){
     $SUDO /bin/kill "$WATCHDOG_PID" 2>/dev/null || true
     exit 1
 }
+# "kernel": the same bring-up, but run by PhxBringup, up to and including full.sh's part. On a failure the reboot stays armed.
+if [ "${1:-}" = kernel ]; then
+    snapshot
+    P gpuboot
+    $SUDO /bin/kill "$WATCHDOG_PID" 2>/dev/null || true
+    exit 0
+fi
 P psp destroy >/dev/null 2>&1 || true
 P psp create "$(printf '0x%x' "$RING_OFF")" >/dev/null
-P stage ~/gpu/fw/psp_13_0_4_toc.bin 256 2304 0x0 >/dev/null
+P stage "$FWDIR/psp_13_0_4_toc.bin" 256 2304 0x0 >/dev/null
 P raw 0x20 "$((TOC_MC & 0xffffffff))" "$((TOC_MC >> 32))" 0x900 0 0 0 >/dev/null
 # The TMR size the PSP asks for: LOAD_TOC's resp.tmr_size (psp_gfx_resp +16; the response sits at +864 in the command
 # buffer, ring + 16 KiB), as Linux psp_load_toc. 64 MiB on the Firebat; 74 MiB (0x4A00000) on the Redmi Book Pro 15
@@ -70,23 +104,7 @@ P raw 0x5 "$((TMR_MC & 0xffffffff))" "$((TMR_MC >> 32))" "$(printf '0x%x' "$TMR_
 echo "== load firmware =="
 L(){ P loadfw "$@" 2>&1 | grep loadfw >> ~/gpu/fwaddr.log; }
 : > ~/gpu/fwaddr.log
-L ~/gpu/fw/gc_11_0_1_pfp.bin 256 263168 2 0x000000
-L ~/gpu/fw/gc_11_0_1_me.bin  256 263168 1 0x100000
-L ~/gpu/fw/gc_11_0_1_mec.bin 256 267008 4 0x200000
-L ~/gpu/fw/sdma_6_0_1.bin    256 17408 71 0x380000
-L ~/gpu/fw/sdma_6_0_1.bin    17664 16896 72 0x3C0000
-L ~/gpu/fw/gc_11_0_1_mes_2.bin 256 135648 33 0x400000
-L ~/gpu/fw/gc_11_0_1_mes_2.bin 135904 131072 34 0x440000
-L ~/gpu/fw/gc_11_0_1_mes1.bin 256 104272 81 0x480000
-L ~/gpu/fw/gc_11_0_1_mes1.bin 104528 131072 82 0x4C0000
-L ~/gpu/fw/gc_11_0_1_imu.bin 256 66048 68 0x500000
-L ~/gpu/fw/gc_11_0_1_imu.bin 66304 66048 69 0x600000
-L ~/gpu/fw/gc_11_0_1_rlc.bin 25344 2560 20 0x700000
-L ~/gpu/fw/gc_11_0_1_rlc.bin 27904 21104 21 0x720000
-L ~/gpu/fw/gc_11_0_1_rlc.bin 49008 66048 26 0x800000
-L ~/gpu/fw/gc_11_0_1_rlc.bin 115056 33280 48 0x840000
-L ~/gpu/fw/gc_11_0_1_rlc.bin 148336 8704 25 0x880000
-L ~/gpu/fw/gc_11_0_1_rlc.bin 256 25088  8 0x300000
+for f in "${FW[@]}"; do L $f; done
 # A firmware the PSP refused (IMU above all) leaves the SMU waiting forever on EnableGfxImu, and then it answers no
 # message until the next power cycle: stop here instead. phxctl fails on its own when a load is refused, this also holds
 # with an older one that did not.
@@ -102,5 +120,6 @@ P smu 0x2 0 | tail -1
 P smu 0x16 1 | tail -1
 sleep 2
 P regs 0xee7e 0x21a0 0x2004 0x263e
+snapshot || echo "the kernel keeps no firmware: the GPU will not come back after a sleep that cuts its power"
 $SUDO /bin/kill "$WATCHDOG_PID" 2>/dev/null || true
 echo "watchdog cancelled"

@@ -36,7 +36,7 @@ int main(int argc, char **argv) {
         printf("class %s\n\"phx-build\" = 34\n", strcmp(env("BOOT_M2"), "1") ? "IONDRVFramebuffer" : amdfb ? "PhxAMDFB" : accel ? "NMXAccel" : "IOFramebuffer");
     } else if (phxctl && !strcmp(first, "vram")) printf("\nvram+0x%08lx: %s\n", strtoul(argv[2], NULL, 0), env("BOOT_TMR"));
     else if (loadfw) printf("loadfw fw -> kr 0x00000000  status %s\n", env("BOOT_FW_STATUS"));
-    else if (phxctl) puts("ok");
+    else if (phxctl) puts(strcmp(first, "gpuboot") ? "ok" : "gpuboot -> kr 0x00000000  step 17");
     else if (!strcmp(name, "mesboot")) puts("compute: ready");
     fflush(stdout);
     if (*env("BOOT_FAIL") && (!strcmp(command, env("BOOT_FAIL")) || (loadfw && !strcmp(env("BOOT_FAIL"), "loadfw")))) return 7;
@@ -57,7 +57,7 @@ def fake_command():
 
 class BringupFailureTest(unittest.TestCase):
     def run_script(self, name, fail='', kill_status=0, boot_full_status=0, m2=False, arming=False, layout=None,
-                   tmr='04000000', fw_status='0x00000000'):
+                   tmr='04000000', fw_status='0x00000000', kernel=False, pending=None):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
             gpu = base / 'gpu'
@@ -84,15 +84,21 @@ class BringupFailureTest(unittest.TestCase):
                 end = text.index('# a copied frame completes' if arming else '# no BO cache flushing per submit/wait')
                 path.write_text(text[:end]+('fi\n' if arming else '')+'echo reached >> "$G/../reached"\n')
                 (gpu/'full.sh').write_text('echo "compute: attempted"\nexit '+str(boot_full_status)+'\n')
+            if kernel:
+                (gpu/'phxboot-kernel').touch()
+            if pending is not None:
+                (base/'pending').write_text(pending)
             result = subprocess.run(['bash', str(path),'kiqsched'],capture_output=True,text=True,timeout=10,
                                     env=dict(os.environ,PATH=str(commands)+':/usr/bin:/bin',BOOT_TEST=str(base),
                                              BOOT_FAIL=fail,KILL_STATUS=str(kill_status),BOOT_M2=str(int(m2)),
-                                             BOOT_TMR=tmr,BOOT_FW_STATUS=fw_status,
+                                             BOOT_TMR=tmr,BOOT_FW_STATUS=fw_status,KERNEL='1' if kernel else '',
                                              BOOT_FB_LAYOUT=''.join('    "%s" = %s\n' % i for i in (layout if layout is not None else {
                                                  'phx-fb-phys': 0x6A04000000, 'phx-fb-mc-base': 0x8000000000,
                                                  'phx-fb-size': 0x20000000, 'phx-fb-aper-len': 0x10000000}).items())))
             events = [json.loads(s) for s in (base/'events').read_text().splitlines()]
             self.output = result.stdout + result.stderr
+            self.flags = {f.name for f in gpu.glob('phxboot-kernel*')}
+            self.pending = (base/'pending').read_text() if (base/'pending').exists() else None
             return result.returncode, events, (base/'reached').exists()
 
     def test_tmr_uses_captured_physical_and_mc_addresses(self):
@@ -204,6 +210,49 @@ class BringupFailureTest(unittest.TestCase):
     def test_best_effort_destroy_does_not_abort(self):
         rc, _, _ = self.run_script('bringup5.sh','phxctl psp destroy')
         self.assertEqual(rc,0)
+
+    def test_the_kernel_gets_the_images_the_psp_got(self):
+        rc, events, _ = self.run_script('bringup5.sh')
+        self.assertEqual(rc, 0)
+        calls = [args for name, args in events if name == 'phxctl']
+        loads = [args[1:] for args in calls if args[0] == 'loadfw']
+        toc = next(args for args in calls if args[0] == 'stage')
+        snap = calls[-1]
+        self.assertEqual(snap[:2], ['fwsnap', '0'])
+        self.assertEqual([snap[i:i + 5] for i in range(2, len(snap), 5)], [toc[1:4] + ['0xFFFF', '0x0']] + loads)
+        # an older driver without the copy still boots
+        rc, events, _ = self.run_script('full.sh', 'phxctl fwsnap 0')
+        self.assertEqual(rc, 0)
+        self.assertIn('kiqsched', [args[0] for name, args in events if name == 'mesboot'])
+
+    def test_kernel_mode_leaves_the_hardware_to_the_driver(self):
+        rc, events, _ = self.run_script('full.sh', kernel=True)
+        self.assertEqual(rc, 0, self.output)
+        self.assertEqual([args[0] for name, args in events if name in ('phxctl', 'mesboot')], ['fwsnap', 'gpuboot'])
+        self.assertEqual(sum(name == 'kill' for name, _ in events), 1)
+        for fail in ('phxctl fwsnap 0', 'phxctl gpuboot'):
+            with self.subTest(fail=fail):
+                rc, events, _ = self.run_script('full.sh', fail, kernel=True)
+                self.assertEqual(rc, 7)
+                self.assertIn('bringup5 failed', self.output)
+                self.assertFalse(any(name in ('kill', 'mesboot') for name, _ in events))
+
+    def test_kernel_mode_is_tried_once_until_it_has_worked(self):
+        for fail_status in (0, 7):
+            with self.subTest(status=fail_status):
+                rc, events, reached = self.run_script('phxboot.sh', boot_full_status=fail_status, m2=True, kernel=True)
+                self.assertEqual(self.flags, {'phxboot-kernel.tried'})   # put back only at the end of the boot
+                self.assertEqual(reached, fail_status == 0)
+                # a failure goes back to the scripts and leaves the 120 Hz framebuffer armed
+                self.assertEqual(['shutdown', ['-r', 'now']] in events, fail_status != 0)
+                self.assertFalse(any(name == 'nvram' for name, _ in events))
+                self.assertEqual(self.pending, 'kernel\n' if fail_status == 0 else None)
+
+    def test_an_unfinished_kernel_attempt_does_not_trip_the_kill_switch(self):
+        for marker, goes_on in (('kernel\n', True), ('', False)):
+            with self.subTest(marker=marker):
+                _, _, reached = self.run_script('phxboot.sh', pending=marker)
+                self.assertEqual(reached, goes_on)
 
     def test_missing_watchdog_process_is_benign_after_success(self):
         rc, _, _ = self.run_script('full.sh',kill_status=1)
