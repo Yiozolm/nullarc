@@ -798,21 +798,42 @@ static void kiqreg_test(void)
 }
 
 // SDMA0 queue0: WRITE_LINEAR of one dword to an arbitrary 64-bit address (ring in VRAM at 0x2000000, MC addressed)
+#define SDMA_RING 0x2000000ull
+#define SDMA_WB   0x2001000ull            // +0 read pointer, +0x10 write pointer poll
 static void sdma_write(uint64_t dst, uint32_t val)
 {
-   const uint64_t ring = 0x2000000ull;
-   for (int i = 0; i < 8; i++) vw(ring + i * 4, 0);
-   vw(ring + 0, 0x00000002); vw(ring + 4, (uint32_t)dst); vw(ring + 8, (uint32_t)(dst >> 32)); vw(ring + 12, 0); vw(ring + 16, val);
+   for (int i = 0; i < 8; i++) vw(SDMA_RING + i * 4, 0);
+   vw(SDMA_RING + 0, 0x00000002); vw(SDMA_RING + 4, (uint32_t)dst); vw(SDMA_RING + 8, (uint32_t)(dst >> 32)); vw(SDMA_RING + 12, 0); vw(SDMA_RING + 16, val);
    wr(0x12E0, 0x00040800);
    wr(0x12E3, 0); wr(0x12E4, 0); wr(0x12E5, 0); wr(0x12E6, 0);
-   wr(0x1313, 0x02001010); wr(0x1312, 0x80); wr(0x12E8, 0x80); wr(0x12E9, 0x02001000);
-   wr(0x12E0, 0x00841814); wr(0x12E1, 0x80020000); wr(0x12E2, 0);
+   wr(0x1313, (uint32_t)MC(SDMA_WB + 0x10)); wr(0x1312, (uint32_t)(MC(SDMA_WB + 0x10) >> 32));
+   wr(0x12E8, (uint32_t)(MC(SDMA_WB) >> 32)); wr(0x12E9, (uint32_t)MC(SDMA_WB));
+   wr(0x12E0, 0x00841814); wr(0x12E1, (uint32_t)(MC(SDMA_RING) >> 8)); wr(0x12E2, (uint32_t)(MC(SDMA_RING) >> 40));
    wr(0x1315, 1); wr(0x12E5, 0); wr(0x12E6, 0); wr(0x1315, 0);
    wr(0xF89A, 0x08084000);
    wr(0x12E0, 0x00841815); wr(0x12EA, 0x101);
-   vw(0x2001010, 0x14);
+   vw(SDMA_WB + 0x10, 0x14);
    wr(0x1315, 1); wr(0x12E5, 0x14); wr(0x12E6, 0); wr(0x1315, 0);
-   usleep(200000);
+   for (int i = 0; i < 20 && rd(0x12E3) != 0x14; i++) usleep(10000);
+}
+// Nothing here uses SDMA, but it must run (Linux sdma_v6_0_gfx_resume_instance): while it stays halted the SMU counts the GPU as 100% busy,
+// holds GFXCLK at its maximum on an idle desktop and never enters GFXOFF. Measured 2026-12-31: package 12.8 W -> 6.5 W at idle.
+// A failure costs only that saving, so it does not fail the boot.
+#ifndef SDMA_OFF
+#define SDMA_OFF "/Users/Shared/gpu/phxboot-no-sdma"
+#endif
+static void sdma_start(void)
+{
+   if (!access(SDMA_OFF, F_OK)) { printf("sdma: left halted (%s)\n", SDMA_OFF); return; }
+   const uint32_t cntl = rd(0x127C), halt = rd(0xF89A) | 1u;
+   vw(TESTBUF + 0x200, 0);
+   wr(0x127C, cntl | 1u << 28 | 1u);     // SDMA0_CNTL: CTXEMPTY_INT_ENABLE (tells the RLC that the queue is empty), TRAP_ENABLE
+   wr(0x1282, 0); wr(0x128E, 1); wr(0x129C, 0x1F000689);
+   sdma_write(MC(TESTBUF + 0x200), 0x5D5D5D5D);
+   const uint32_t got = vr(TESTBUF + 0x200);
+   printf("sdma: test write 0x%08x (want 5d5d5d5d) rptr=0x%x status=0x%08x\n", got, rd(0x12E3), rd(0x1285));
+   if (got != 0x5D5D5D5D) { wr(0x12E0, 0x00040800); wr(0xF89A, halt); wr(0x127C, cntl); printf("sdma: does not work, halted again\n"); }
+   stage("SDMA started");
 }
 static void sdma_sys_test(void)
 {
@@ -840,7 +861,7 @@ int main(int argc, char **argv)
    if (all || !strcmp(argv[1], "gart")) { stage("---- before GART"); gart(); stage("GART on"); }
    if (all || !strcmp(argv[1], "mes")) mes_start();
    if (!strcmp(argv[1], "kiqdb")) { use_db = 1; kiq_test(); }
-   if (!strcmp(argv[1], "kiqsched")) { kiq_init_only(); sched_test(); }
+   if (!strcmp(argv[1], "kiqsched")) { kiq_init_only(); sched_test(); if (!failed && env_on("MESBOOT_GFX")) sdma_start(); }
    if (!strcmp(argv[1], "claim")) {   // GPU is up: let PhxAccel (the Metal accelerator) start on it
       uint64_t in[1] = {1};
       printf("claim -> kr 0x%x\n", check_io(IOConnectCallScalarMethod(conn, 113, in, 1, NULL, NULL), "claim"));

@@ -60,7 +60,7 @@ static inline CFTypeRef IORegistryEntryCreateCFProperty(io_service_t svc, CFStri
     num.val = strtoll(env, NULL, 0);
     return &num;
 }
-static unsigned fake_seq, fake_gfx_wptr;
+static unsigned fake_seq, fake_gfx_wptr, fake_sdma;
 static inline int event(unsigned sel, const uint64_t *in, unsigned ni, size_t bytes) {
     const char *path = getenv("IO_EVENTS");
     if (path) {
@@ -93,6 +93,7 @@ static inline kern_return_t IOConnectCallScalarMethod(io_connect_t c, unsigned s
     }
     if (sel == 110 && in[0] == 0x16 * 4) fake_seq++;
     if (sel == 110 && in[0] == 0x116 * 4) fake_gfx_wptr = in[1];
+    if (sel == 108 && in[0] == 0x12E5 && !getenv("SDMA_DEAD")) fake_sdma = in[1];
     return 0;
 }
 static inline kern_return_t IOConnectCallMethod(io_connect_t c, unsigned sel,
@@ -104,6 +105,9 @@ static inline kern_return_t IOConnectCallMethod(io_connect_t c, unsigned sel,
     if (buf && sz) {
         memset(buf, 0, *sz);
         if (sel == 2 && *sz >= 4 && (in[0]==0xC040 || in[0]==0xC041)) *(uint32_t *)buf=0xDEADBEEF;
+        if (sel == 2 && in[0] == 0x12E3) *(uint32_t *)buf = fake_sdma;
+        if (sel == 2 && in[0] == 0xF89A) *(uint32_t *)buf = 0x08084001;
+        if (sel == 2 && in[0] == 0x127C) *(uint32_t *)buf = 0x2440;
         if (sel == 2 && *sz >= 4 && getenv("AUX_STATUS_BYTES")) {
             unsigned reg = in[0] - (0x34c0 + 0x1f50);
             if (reg == 0) *(uint32_t *)buf = 1;
@@ -114,6 +118,7 @@ static inline kern_return_t IOConnectCallMethod(io_connect_t c, unsigned sel,
             if (in[0] == 0x2511000 + 32 && !getenv("MES_TIMEOUT")) *(uint32_t *)buf = fake_seq;
             if (in[0] == 0x2511000 + 64) *(uint32_t *)buf = 1;
             if (in[0] == 0x2574000) *(uint32_t *)buf = fake_gfx_wptr;
+            if (in[0] == 0x2520200 && fake_sdma) *(uint32_t *)buf = 0x5D5D5D5D;
             if (in[0] == 0x2520000 && !getenv("COMPUTE_TIMEOUT")) *(uint32_t *)buf = 0xFEEDF00D;
             if (in[0] == 0x2520040 && !getenv("GFX_TIMEOUT")) *(uint32_t *)buf = 0x6F7A6F7A;
         }
@@ -143,7 +148,7 @@ class TransportCLI(unittest.TestCase):
         for name in ('phxctl', 'mesboot', 'phxaux'):
             subprocess.run([compiler, '-std=gnu11', '-O2', '-Wall', '-Wextra',
                             '-I', str(cls.base), '-DSTAGE_FLAG="%s"' % (cls.base / 'stage-flag'),
-                            '-DSTAGE_LOG="%s"' % (cls.base / 'stage.log'), str(ROOT / 'tools/phxctl' / (name + '.c')),
+                            '-DSTAGE_LOG="%s"' % (cls.base / 'stage.log'), '-DSDMA_OFF="%s"' % (cls.base / 'sdma-off'), str(ROOT / 'tools/phxctl' / (name + '.c')),
                             '-o', str(cls.base / name)], check=True, capture_output=True, text=True)
         cls.firmware = cls.base / 'fw.bin'
         cls.firmware.write_bytes(bytes(range(256)) * 32)
@@ -294,8 +299,8 @@ class TransportCLI(unittest.TestCase):
             staged = [self.run_cli('mesboot', [s], **env) for s in steps]
         finally:
             flag.unlink()
-        self.assertEqual(len(log.read_text().splitlines()), 11)
-        self.assertIn('graphics work done', log.read_text().splitlines()[-1])
+        self.assertEqual(len(log.read_text().splitlines()), 12)
+        self.assertIn('SDMA started', log.read_text().splitlines()[-1])
         for step, (a, before), (b, after) in zip(steps, plain, staged):
             with self.subTest(step=step):
                 self.assertEqual((a.returncode, a.stdout), (0, b.stdout))
@@ -311,6 +316,26 @@ class TransportCLI(unittest.TestCase):
         for c in calls:   # each doorbell belongs to exactly one side
             if c[0] == 110:
                 self.assertTrue(c[2] < 0x450 or c[2] == 0x458, c)
+
+    def test_mesboot_leaves_sdma_running(self):
+        env = dict(MESBOOT_CS='1', MESBOOT_GFX='1', ADOPT='1', ADOPT_GFX='1')
+        off = self.base / 'sdma-off'
+        last = lambda calls: {c[2]: c[3] for c in calls if c[0] == 108 and (0x127c <= c[2] <= 0x1315 or c[2] == 0xf89a)}
+        result, calls = self.run_cli('mesboot', ['kiqsched'], **env)
+        self.assertEqual(result.returncode, 0); self.assertIn('sdma: test write 0x5d5d5d5d', result.stdout)
+        regs = last(calls)
+        self.assertEqual((regs[0x127c], regs[0xf89a] & 1, regs[0x12e0], regs[0x12e5]), (0x10002441, 0, 0x00841815, 0x14))
+        self.assertLess(max(i for i, c in enumerate(calls) if c[0] == 112), min(i for i, c in enumerate(calls) if c[0] == 108 and c[2] == 0xf89a))
+        result, calls = self.run_cli('mesboot', ['kiqsched'], SDMA_DEAD='1', **env)   # no answer: halted as before, the boot goes on
+        self.assertEqual(result.returncode, 0); self.assertIn('halted again', result.stdout)
+        regs = last(calls)
+        self.assertEqual((regs[0x127c], regs[0xf89a] & 1, regs[0x12e0] & 1), (0x2440, 1, 0))
+        off.touch()
+        try:
+            result, calls = self.run_cli('mesboot', ['kiqsched'], **env)
+        finally:
+            off.unlink()
+        self.assertEqual(result.returncode, 0); self.assertEqual(last(calls), {})
 
     def test_mesboot_clears_the_queue_write_pointer(self):
         # CP_HQD_PQ_WPTR_LO/HI are seg0 + 0x1fdf/0x1fe0 = 0x323f/0x3240; the base used to be added twice (0x449f, a display register)
