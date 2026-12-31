@@ -20,7 +20,7 @@ FB_SIZE=$(fb_number phx-fb-size)
 FB_APER=$(fb_number phx-fb-aper-len)
 if (( FB_PHYS == 0 || FB_MC == 0 || (FB_PHYS & 0xffffff) || (FB_MC & 0xffffff) ||
       FB_SIZE < 0xc000000 || FB_APER < 0xc000000 )); then
-    echo "framebuffer layout cannot contain the 64 MiB TMR at offset 128 MiB" >&2
+    echo "framebuffer layout cannot contain a 64 MiB TMR at offset 128 MiB" >&2
     exit 1
 fi
 BOOTFB=0
@@ -42,11 +42,30 @@ TMR_MC=$((FB_MC + 0x8000000))
 TMR_PHYS=$((FB_PHYS + 0x8000000))
 echo "== watchdog: reboot in 3 min unless cancelled =="
 WATCHDOG_PID=$($SUDO bash -c 'nohup shutdown -r +3 </dev/null >/dev/null 2>&1 & echo $!')
+# For the refusals below only: the PSP has answered and the GPU is untouched beyond it, so no reboot is needed, and one
+# would only meet the same refusal on every boot. Any other failure leaves the reboot armed.
+refuse(){
+    echo "$1" >&2
+    $SUDO /bin/kill "$WATCHDOG_PID" 2>/dev/null || true
+    exit 1
+}
 P psp destroy >/dev/null 2>&1 || true
 P psp create "$(printf '0x%x' "$RING_OFF")" >/dev/null
 P stage ~/gpu/fw/psp_13_0_4_toc.bin 256 2304 0x0 >/dev/null
 P raw 0x20 "$((TOC_MC & 0xffffffff))" "$((TOC_MC >> 32))" 0x900 0 0 0 >/dev/null
-P raw 0x5 "$((TMR_MC & 0xffffffff))" "$((TMR_MC >> 32))" 0x4000000 0x2 \
+# The TMR size the PSP asks for: LOAD_TOC's resp.tmr_size (psp_gfx_resp +16; the response sits at +864 in the command
+# buffer, ring + 16 KiB), as Linux psp_load_toc. 64 MiB on the Firebat; 74 MiB (0x4A00000) on the Redmi Book Pro 15
+# 2023, where a 64 MiB TMR made the PSP place firmware past its end and refuse IMU_I (status 0xffff000b), after which
+# the SMU never answered EnableGfxImu (2026-11-20, Linux trace: "reserve 0x4a00000 ... for PSP TMR").
+TMR_HEX=$(P vram "$(printf '0x%x' $((RING_OFF + 0x4000 + 864 + 16)))" 1 | awk '/^vram\+/{print $2}')
+[[ $TMR_HEX =~ ^[0-9a-f]{8}$ ]] || refuse "LOAD_TOC response unreadable: stopping before SETUP_TMR"
+TMR_SIZE=$((16#$TMR_HEX))
+# PHX_VRAM_TMR_CAP is 128 MiB, and the TMR must end inside the carve-out
+if (( TMR_SIZE < 0x400000 || TMR_SIZE > 0x8000000 || (TMR_SIZE & 0xfff) || 0x8000000 + TMR_SIZE > FB_SIZE )); then
+    refuse "LOAD_TOC gave an implausible TMR size 0x$TMR_HEX: stopping before SETUP_TMR"
+fi
+printf '== TMR: 0x%x bytes at MC 0x%x (LOAD_TOC) ==\n' "$TMR_SIZE" "$TMR_MC"
+P raw 0x5 "$((TMR_MC & 0xffffffff))" "$((TMR_MC >> 32))" "$(printf '0x%x' "$TMR_SIZE")" 0x2 \
     "$((TMR_PHYS & 0xffffffff))" "$((TMR_PHYS >> 32))" >/dev/null
 echo "== load firmware =="
 L(){ P loadfw "$@" 2>&1 | grep loadfw >> ~/gpu/fwaddr.log; }
@@ -68,6 +87,13 @@ L ~/gpu/fw/gc_11_0_1_rlc.bin 49008 66048 26 0x800000
 L ~/gpu/fw/gc_11_0_1_rlc.bin 115056 33280 48 0x840000
 L ~/gpu/fw/gc_11_0_1_rlc.bin 148336 8704 25 0x880000
 L ~/gpu/fw/gc_11_0_1_rlc.bin 256 25088  8 0x300000
+# A firmware the PSP refused (IMU above all) leaves the SMU waiting forever on EnableGfxImu, and then it answers no
+# message until the next power cycle: stop here instead. phxctl fails on its own when a load is refused, this also holds
+# with an older one that did not.
+if [ "$(grep -c loadfw ~/gpu/fwaddr.log)" -ne 17 ] ||
+   grep -E 'kr 0x0*[1-9a-f]|status 0x0*[1-9a-f]' ~/gpu/fwaddr.log >&2; then
+    refuse "firmware load failed: stopping before AUTOLOAD_RLC"
+fi
 echo "== AUTOLOAD_RLC =="
 P autoload
 echo "== SMU 0x3, 0x2, EnableGfxImu(param=1) (linux order) =="

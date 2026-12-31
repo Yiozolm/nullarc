@@ -275,7 +275,7 @@ struct PhxBringup {
     Memory memory, doorbell;
     Memory *fbAper=&memory, *doorbellMap=&doorbell, *mmio=&memory;
     uint64_t fbMcBase=1, fbAperLen=4096, gSeq=7;
-    bool hangCall=true;
+    bool hangCall=true, gpuAdopted=false;
     bool vmHealthy() const { return true; }
     Lock mutex; Lock *gpuLock=&mutex;
     GpuQueue gq[2]{};
@@ -293,9 +293,9 @@ int main() {
     auto &q=owner.gq[0]; q.ready=true; q.tail=1; q.fseq[0]=7; q.fenceOff=1536;
     uint64_t in[6]={0,256,1024,0,0,1536};
     assert(owner.adoptQueue(in)==kIOReturnBusy);
-    assert(q.tail==1 && q.fseq[0]==7 && q.ready && !owner.gpuLock->held);
+    assert(q.tail==1 && q.fseq[0]==7 && q.ready && !owner.gpuAdopted && !owner.gpuLock->held);
     uint64_t done=7; std::memcpy(owner.memory.bytes+1536,&done,8);
-    assert(owner.adoptQueue(in)==0 && q.ready && !q.tail && q.ringDw==256);
+    assert(owner.adoptQueue(in)==0 && q.ready && owner.gpuAdopted && !q.tail && q.ringDw==256);
     in[0]=~0ull-255;
     assert(owner.adoptQueue(in)==kIOReturnBadArgument && q.ringDw==256);
     in[0]=0;

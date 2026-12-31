@@ -111,11 +111,13 @@ enum {
  * offset from phx-bootfb-bytes, the kext refuses one inside the console) and must end below PHX_VRAM_RING_LIMIT, where
  * the scripts' fixed structures begin (SDMA test ring 32 MiB, GART table 36 MiB, MES queues 37 MiB).
  * TMR (Trusted Memory Region) the PSP copies firmware into; fw_buf where the CPU stages ucode for LOAD_IP_FW.
- * The TMR is where bringup5.sh's SETUP_TMR has always put it (128 MiB, 64 MiB long), so even a 512 MiB UMA carve-out
- * holds every region. */
+ * The TMR is where bringup5.sh's SETUP_TMR has always put it (128 MiB). Its size is the one the PSP asks for in
+ * LOAD_TOC's response: 64 MiB on the Firebat, 74 MiB (0x4A00000) on the Redmi Book Pro 15 2023, where a 64 MiB TMR made
+ * the PSP refuse the IMU firmware (2026-11-20). Even a 256 MiB UMA carve-out holds every region. */
 #define PHX_VRAM_RING_LIMIT 0x2000000ull   /* 32 MiB */
 #define PHX_VRAM_TMR_OFF    0x8000000ull   /* 128 MiB */
-#define PHX_VRAM_TMR_CAP    0x4000000ull   /* up to 64 MiB */
+#define PHX_VRAM_TMR_MIN    0x4000000ull   /* the carve-out must hold at least 64 MiB of it */
+#define PHX_VRAM_TMR_CAP    0x8000000ull   /* up to 128 MiB */
 #define PHX_VRAM_FWBUF_OFF  0x4000000ull   /* 64 MiB */
 #define PHX_VRAM_FWBUF_SIZE 0x1000000ull   /* 16 MiB */
 

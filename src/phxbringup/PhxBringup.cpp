@@ -30,7 +30,7 @@
 #include "PhxPendingFences.h"
 #include "PhxRange.h"
 
-#define PHX_KEXT_BUILD 41u
+#define PHX_KEXT_BUILD 42u
 
 // debug.phxbos_flush: how a client's BOs are made coherent around each submission and each completed wait.
 // 2 = clflush every line (the bring-up way), 1 = clflushopt (the same lines, pipelined), 0 = none (the GPU maps system
@@ -91,6 +91,9 @@ static constexpr uint32_t kIhRingBytes          = 0x00010000u;     // 64 KiB (RB
 static constexpr uint32_t kIhRingMask           = kIhRingBytes - 1u;
 static constexpr uint64_t kIhWptrOff            = 0x05060000ull;
 static constexpr uint32_t kCpEopIntMask         = 0x84000000u;     // GENERIC0_INT_ENABLE (bit 31) | TIME_STAMP_INT_ENABLE (bit 26)
+// NBIO 7.7 RCC_DOORBELL_APER_EN (base[2] 0xd20 + 0xc0), bit 0: full.sh sets it, a GPU power loss resets it.
+// Outside GC, so it can be read after a wake before knowing whether GC still has power.
+static constexpr uint32_t kRegDoorbellAperEn    = 0x0de0;
 
 class PhxBringup;
 static PhxBringup *gPhxBringup = nullptr;
@@ -103,6 +106,8 @@ static int gCgPgState = 0;
 static int gWaitSpinUs = 50;
 static volatile int gFenceIrq = 0;
 static int gIrqState = 0;
+static int gPmState = 1;
+static volatile SInt32 gPmCycles = 0;
 static int gIrqLastWptr = 0;
 static SInt64 gIrqCount = 0;
 static SInt64 gIrqWakeups = 0;
@@ -123,6 +128,7 @@ static SInt64 gVmMapUsTotal = 0;
 static int phx_gfxoff_sysctl SYSCTL_HANDLER_ARGS;
 static int phx_cgpg_sysctl SYSCTL_HANDLER_ARGS;
 static int phx_fence_irq_sysctl SYSCTL_HANDLER_ARGS;
+static int phx_pm_cycle_sysctl SYSCTL_HANDLER_ARGS;
 SYSCTL_PROC(_debug, OID_AUTO, phx_gfxoff, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN,
             NULL, 0, phx_gfxoff_sysctl, "I",
             "1 = enable kernel-managed GC 11.0.1 GFXOFF when GPU queues are idle, 0 = force awake");
@@ -142,6 +148,11 @@ SYSCTL_INT(_debug, OID_AUTO, phx_wait_spin_us, CTLFLAG_RW | CTLFLAG_LOCKED, &gWa
 SYSCTL_PROC(_debug, OID_AUTO, phx_fence_irq, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN,
             NULL, 0, phx_fence_irq_sysctl, "I",
             "1 = enable IH v6.0 hardware MSI fence interrupts in doWaitSeq (0 = polling fallback)");
+SYSCTL_PROC(_debug, OID_AUTO, phx_pm_cycle, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN,
+            NULL, 0, phx_pm_cycle_sysctl, "I",
+            "write 1 = run the driver's sleep and wake paths once with the GPU powered; reads the wakes completed");
+SYSCTL_INT(_debug, OID_AUTO, phx_pm_state, CTLFLAG_RD | CTLFLAG_LOCKED, &gPmState, 0,
+           "1 = awake, 0 = asleep, -1 = the GPU lost its state over a sleep (reboot to use it again)");
 SYSCTL_INT(_debug, OID_AUTO, phx_irq_state, CTLFLAG_RD | CTLFLAG_LOCKED, &gIrqState, 0,
            "IH v6.0 MSI fence interrupt status (0=off, 1=active, <0=error)");
 SYSCTL_QUAD(_debug, OID_AUTO, phx_irq_count, CTLFLAG_RD | CTLFLAG_LOCKED, &gIrqCount,
@@ -242,7 +253,9 @@ public:
     IOReturn adoptQueue(const uint64_t in[6]);
     IOReturn claimAccel();
     bool vmHealthy() const { return !__atomic_load_n(&vmFaulted, __ATOMIC_ACQUIRE); }
-    bool gpuReady() const { return gq[0].ready || gq[1].ready; }
+    bool gpuReady() const { return !gpuLost && (gq[0].ready || gq[1].ready); }
+    // true from the first adopted queue on: with the GPU gone after that, work must fail instead of retiring at once
+    bool gpuWasAdopted() const { return gpuAdopted; }
     // one GPUVM context (VMID 8..15) per client process: RADV instances allocate VAs independently
     uint32_t vmidAlloc();
     bool vmidFree(uint32_t vmid, uint64_t lastSeq);
@@ -253,6 +266,7 @@ public:
     uint64_t gpuRetired() const;
     const phx_topology *capturedTopology() const { return topology; }
     IOReturn setPowerState(unsigned long ordinal, IOService *whichDevice) override;
+    IOReturn cyclePower();
     IOReturn setGfxOffEnabled(bool enable);
     IOReturn setCgPgEnabled(bool enable);
     IOReturn setFenceIrqEnabled(bool enable);
@@ -281,6 +295,15 @@ private:
     bool stopped{false};
     const phx_topology *topology{nullptr};
     bool isSleeping{false};
+    // Power changes: the PM thread and debug.phx_pm_cycle, one at a time. Outermost lock (pmLock -> gpuLock -> ...).
+    IOLock *pmLock{nullptr};
+    bool fenceIrqOnWake{false};      // fence interrupts were on at sleep (gpuLock)
+    uint32_t sleepDoorbellAper{0};   // kRegDoorbellAperEn at sleep
+    uint64_t sleepRetired{0};        // gpuRetired() at sleep: the fences in VRAM mean nothing once the GPU is lost
+    bool gpuAdopted{false}, gpuLost{false};
+    void pmSleepLocked();
+    void pmWakeLocked();
+    bool gpuStateLost() const;
     IOPCIDevice *pci{nullptr};
     IOMemoryMap *mmio{nullptr};
     IOLock *smuLock{nullptr};
@@ -522,13 +545,6 @@ bool PhxBringup::start(IOService *provider) {
                   topology->cu_active_number, topology->num_rb_pipes, v, d);
         }
     }
-    PMinit();
-    this->joinPMtree(provider);
-    static IOPMPowerState pmStates[2] = {
-        { 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
-        { 1, IOPMDeviceUsable, IOPMPowerOn, IOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0 }
-    };
-    registerPowerDriver(this, pmStates, 2);
     {   // the GPU must be a bus master before it can DMA to/from system memory (page tables, user BOs)
         uint16_t cmd = pci->configRead16(kIOPCIConfigCommand);
         setProperty("phx-pci-cmd-before", cmd, 16);
@@ -547,6 +563,7 @@ bool PhxBringup::start(IOService *provider) {
     gpuLock = IOLockAlloc();
     gfxOffLock = IOLockAlloc();
     waitLock = IOLockAlloc();
+    pmLock = IOLockAlloc();
     uint32_t dbg = 0;
     debug = PE_parse_boot_argn("phxdebug", &dbg, sizeof(dbg)) && dbg == 1;
     if (mmio) {
@@ -590,6 +607,18 @@ bool PhxBringup::start(IOService *provider) {
     gfxOffCall = thread_call_allocate(gfxOffIdleTick, this);
     hangCall = thread_call_allocate(hangTick, this);
     // hangCall is armed on-demand from gpuSubmit() / deferClient() (0 idle wakeups).
+    // Last, as setPowerState() may run before these calls return and uses the locks above. The nub adds the driver to the
+    // power plane, so it is provider->joinPMtree(this): the other way round (b55302b) the PCI device became its own power
+    // child and this driver was in no plane, never told of a sleep. makeUsable() keeps it, and so the PCI device, at
+    // state 1 while the system is awake, display sleep included.
+    static IOPMPowerState pmStates[2] = {
+        { 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
+        { 1, IOPMDeviceUsable, IOPMPowerOn, IOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0 }
+    };
+    PMinit();
+    provider->joinPMtree(this);
+    registerPowerDriver(this, pmStates, 2);
+    makeUsable();
     registerService();
     return true;
 }
@@ -620,6 +649,9 @@ void PhxBringup::stop(IOService *provider) {
         IOService::stop(provider);
         return;
     }
+    // Waits for a setPowerState() in progress and allows no other: it uses the locks freed below. Before lifecycleLock,
+    // which debug.phx_pm_cycle holds while it has pmLock.
+    PMstop();
     IORWLockWrite(lifecycleLock);
     if (isStopped()) {
         IORWLockUnlock(lifecycleLock);
@@ -687,6 +719,8 @@ void PhxBringup::stop(IOService *provider) {
         sysctl_unregister_oid(&sysctl__debug_phx_cgpg);
         sysctl_unregister_oid(&sysctl__debug_phx_wait_spin_us);
         sysctl_unregister_oid(&sysctl__debug_phx_fence_irq);
+        sysctl_unregister_oid(&sysctl__debug_phx_pm_cycle);
+        sysctl_unregister_oid(&sysctl__debug_phx_pm_state);
         sysctl_unregister_oid(&sysctl__debug_phx_irq_state);
         sysctl_unregister_oid(&sysctl__debug_phx_irq_count);
         sysctl_unregister_oid(&sysctl__debug_phx_irq_wakeups);
@@ -709,7 +743,6 @@ void PhxBringup::stop(IOService *provider) {
     if (quarantine) {
         IOLog("PhxBringup: stopped with DMA resources pinned; reboot required to unload safely\n");
         IORWLockUnlock(lifecycleLock);
-        PMstop();
         IOService::stop(provider);
         return;
     }
@@ -759,48 +792,111 @@ void PhxBringup::stop(IOService *provider) {
         IOLockFree(waitLock);
         waitLock = nullptr;
     }
+    if (pmLock) {
+        IOLockFree(pmLock);
+        pmLock = nullptr;
+    }
     IORWLockUnlock(lifecycleLock);
-    PMstop();
     IOService::stop(provider);
 }
 
-IOReturn PhxBringup::setPowerState(unsigned long ordinal, IOService *whichDevice) {
-    if (ordinal == 0) {
-        IOLog("PhxBringup: powerStateWillChange to sleep (state 0)\n");
-        if (!isSleeping) {
-            if (gpuLock) {
-                IOLockLock(gpuLock);
-                isSleeping = true;
-                if (hangCall && hangArmed) {
-                    thread_call_cancel(hangCall);
-                    hangArmed = false;
-                }
-                if (__atomic_load_n(&gFenceIrq, __ATOMIC_ACQUIRE)) {
-                    __atomic_store_n(&gFenceIrq, 0, __ATOMIC_RELEASE);
-                    ihDisableLocked();
-                }
-                IOLockUnlock(gpuLock);
-            } else {
-                isSleeping = true;
-            }
-            gfxOffDisallow();
-        }
-    } else {
-        IOLog("PhxBringup: powerStateDidChange from sleep (state 1)\n");
-        if (isSleeping) {
-            if (gpuLock) {
-                IOLockLock(gpuLock);
-                isSleeping = false;
-                if (hasPendingHangWorkLocked())
-                    armHangLocked();
-                IOLockUnlock(gpuLock);
-            } else {
-                isSleeping = false;
-            }
-            gfxOffAllow();
-        }
-    }
+IOReturn PhxBringup::setPowerState(unsigned long ordinal, IOService *) {
+    if (!pmLock || !gpuLock || !gfxOffLock)
+        return IOPMAckImplied;
+    IOLockLock(pmLock);
+    if (ordinal == 0)
+        pmSleepLocked();
+    else
+        pmWakeLocked();
+    IOLockUnlock(pmLock);
     return IOPMAckImplied;
+}
+
+// Quiets the driver for a sleep: no interrupts, hang ticks or GFXOFF until pmWakeLocked(). It does not drain the queues
+// or bring the GPU back after a power loss; until that exists, pmWakeLocked() fails closed when the state is gone.
+void PhxBringup::pmSleepLocked() {
+    if (isSleeping)
+        return;
+    IOLog("PhxBringup: going to sleep\n");
+    // Held until the wake: ihDisableLocked() writes GC registers, and nothing may allow GFXOFF in between.
+    gfxOffDisallow();
+    IOLockLock(gpuLock);
+    fenceIrqOnWake = __atomic_load_n(&gFenceIrq, __ATOMIC_ACQUIRE) != 0;
+    if (fenceIrqOnWake) {
+        __atomic_store_n(&gFenceIrq, 0, __ATOMIC_RELEASE);
+        ihDisableLocked();   // before isSleeping, which makes it leave the CP interrupt enables set
+    }
+    sleepRetired = gpuRetiredLocked();
+    const uint32_t aper = mmio ? rreg(kRegDoorbellAperEn) : 0u;
+    sleepDoorbellAper = aper == 0xFFFFFFFFu ? 0u : aper;
+    isSleeping = true;
+    if (hangCall && hangArmed) {
+        thread_call_cancel(hangCall);
+        hangArmed = false;
+    }
+    IOLockUnlock(gpuLock);
+    if (waitLock) {   // waiters go over to polling
+        IOLockLock(waitLock);
+        __atomic_fetch_add(&waitGen, 1u, __ATOMIC_RELEASE);
+        IOLockWakeup(waitLock, waitLock, false);
+        IOLockUnlock(waitLock);
+    }
+    gPmState = 0;
+}
+
+// Only a doorbell aperture that was open at sleep and is shut (or unreadable) now counts as a loss.
+bool PhxBringup::gpuStateLost() const {
+    if (gpuLost)
+        return true;
+    if (!mmio || !gpuAdopted || !(sleepDoorbellAper & 1u))
+        return false;
+    const uint32_t aper = rreg(kRegDoorbellAperEn);
+    return aper == 0xFFFFFFFFu || !(aper & 1u);
+}
+
+void PhxBringup::pmWakeLocked() {
+    if (!isSleeping)
+        return;
+    const bool lost = gpuStateLost();
+    IOLockLock(gpuLock);
+    if (lost) {
+        // The queues, firmware and GART are gone with the power: refuse all GPU work and leave GC registers alone, as
+        // vmFlushTlb() does after a timeout. Memory the GPU could reach stays pinned until the reboot.
+        gpuLost = true;
+        __atomic_store_n(&vmFaulted, true, __ATOMIC_RELEASE);
+        fenceIrqOnWake = false;
+    }
+    isSleeping = false;
+    const bool irq = fenceIrqOnWake;
+    fenceIrqOnWake = false;
+    if (!lost && hasPendingHangWorkLocked())
+        armHangLocked();
+    IOLockUnlock(gpuLock);
+    if (irq) {
+        const IOReturn r = setFenceIrqEnabled(true);
+        if (r != kIOReturnSuccess)
+            IOLog("PhxBringup: fence interrupts did not come back after the wake (0x%x), waits poll\n", static_cast<unsigned>(r));
+    }
+    gfxOffAllow();
+    gPmState = lost ? -1 : 1;
+    OSIncrementAtomic(&gPmCycles);
+    IOLog("PhxBringup: awake%s\n", lost ? ", but the GPU lost its state: no GPU work until a reboot" : "");
+}
+
+// debug.phx_pm_cycle: display sleep never reaches setPowerState(), so this is how the two paths are tried without a
+// system sleep. The GPU keeps its power and clients keep submitting, on polled waits, between the two halves.
+IOReturn PhxBringup::cyclePower() {
+    if (!pmLock || !gpuLock || !gfxOffLock || !gpuReady())
+        return kIOReturnNotReady;
+    IOLockLock(pmLock);
+    const bool busy = isSleeping;
+    if (!busy) {
+        pmSleepLocked();
+        IOSleep(50);
+        pmWakeLocked();
+    }
+    IOLockUnlock(pmLock);
+    return busy ? kIOReturnBusy : kIOReturnSuccess;
 }
 
 // GC 11.0.1 / MMHUB MMIO ranges that require GFX awake (excludes NBIO < 0x1260, DCN 0x34C0..0x6FFF, MP0/MP1/SMUIO 0x16000..0x16FFF)
@@ -1126,6 +1222,7 @@ IOReturn PhxBringup::setFenceIrqEnabled(bool enable) {
         IOLockUnlock(waitLock);
         gfxOffDisallow();
         IOLockLock(gpuLock);
+        fenceIrqOnWake = false;
         ihDisableLocked();
         IOLockUnlock(gpuLock);
         gfxOffAllow();
@@ -1143,7 +1240,9 @@ IOReturn PhxBringup::setFenceIrqEnabled(bool enable) {
     }
     gfxOffDisallow();
     IOLockLock(gpuLock);
-    if (__atomic_load_n(&gFenceIrq, __ATOMIC_ACQUIRE)) {
+    if (isSleeping)
+        fenceIrqOnWake = true;   // pmWakeLocked() turns them on
+    if (isSleeping || __atomic_load_n(&gFenceIrq, __ATOMIC_ACQUIRE)) {
         IOLockUnlock(gpuLock);
         gfxOffAllow();
         return kIOReturnSuccess;
@@ -1279,6 +1378,21 @@ static int phx_fence_irq_sysctl SYSCTL_HANDLER_ARGS {
     if (r == kIOReturnUnsupported)
         return ENOTSUP;
     return EIO;
+}
+
+static int phx_pm_cycle_sysctl SYSCTL_HANDLER_ARGS {
+    int v = gPmCycles;
+    int err = sysctl_handle_int(oidp, &v, 0, req);
+    if (err || !req->newptr)
+        return err;
+    if (v != 1)
+        return EINVAL;
+    PhxBringup *me = gPhxBringup;
+    if (!me || !me->beginAccess())
+        return ENXIO;
+    const IOReturn r = me->cyclePower();
+    me->endAccess();
+    return r == kIOReturnSuccess ? 0 : r == kIOReturnBusy ? EBUSY : EIO;
 }
 
 static int phx_gfxoff_sysctl SYSCTL_HANDLER_ARGS {
@@ -1693,6 +1807,7 @@ IOReturn PhxBringup::adoptQueue(const uint64_t in[6]) {
     fence[1] = static_cast<uint32_t>(gSeq >> 32);
     hdpFlush();
     q.ready = true;
+    gpuAdopted = true;
     IOLockUnlock(gpuLock);
     IOLog("PhxBringup: adopted %s queue ring=+0x%llx (%llu dw) wptr=%llu doorbell=+0x%llx\n",
           qi ? "gfx" : "compute", ringOff, ringDw, wptr, dbByte);
@@ -1917,6 +2032,8 @@ uint64_t PhxBringup::gpuRetired() const {
 }
 
 uint64_t PhxBringup::gpuRetiredLocked() const {
+    if (gpuLost)
+        return sleepRetired;
     uint64_t r = gSeq;
     for (const GpuQueue &q : gq) {
         if (!q.ready)
@@ -2018,6 +2135,8 @@ IOReturn PhxBringup::gpuSubmit(uint32_t handle, bool gfx, const uint64_t *ibVa, 
 }
 
 bool PhxBringup::hasPendingHangWorkLocked() const {
+    if (gpuLost)
+        return false;
     if (retiringClients != nullptr)
         return true;
     for (const GpuQueue &q : gq) {
@@ -2061,7 +2180,7 @@ void PhxBringup::hangTick(thread_call_param_t self, thread_call_param_t) {
 
 void PhxBringup::hangCheck() {
     const int limitMs = gHangMs;
-    if (limitMs <= 0 || !mmio || !gpuLock)
+    if (limitMs <= 0 || !mmio || !gpuLock || !gpuReady())
         return;
     uint64_t limit;
     nanoseconds_to_absolutetime(static_cast<uint64_t>(limitMs) * 1000000ull, &limit);
@@ -2155,7 +2274,7 @@ IOReturn PhxBringup::pspRing(uint32_t op, uint64_t carveOffset, uint64_t out[4])
         } else if ((carveOffset & 0xFFF) || carveOffset < bootFbBytes ||
                    !phxRangeFits(carveOffset, PHX_PSP_FENCE_REL + 0x1000, PHX_VRAM_RING_LIMIT) ||
                    PHX_VRAM_FWBUF_OFF + PHX_VRAM_FWBUF_SIZE > fbAperLen ||
-                   (fbSize && PHX_VRAM_TMR_OFF + PHX_VRAM_TMR_CAP > fbSize)) {
+                   (fbSize && PHX_VRAM_TMR_OFF + PHX_VRAM_TMR_MIN > fbSize)) {
             // ring+cmd+fence above the live console and below the scripts' structures; fw_buf must fit the aperture
             // and the TMR the UMA carve-out
             r = kIOReturnBadArgument;
@@ -2350,12 +2469,15 @@ IOReturn PhxBringup::pspCtl(uint32_t op, uint32_t arg, uint64_t out[4]) {
         return kIOReturnNotReady;
     IOLockLock(smuLock);
     IOReturn r;
+    const uint32_t size = arg ? arg : 0x400000u;
     if (!ringMc) {
         r = kIOReturnNotReady;
+    } else if (op == 1 && ((size & 0xFFFu) || size > PHX_VRAM_TMR_CAP || (fbSize && !phxRangeFits(tmrOff, size, fbSize)))) {
+        // refused, never cut short: a TMR smaller than LOAD_TOC asked for makes the PSP reject firmware later on
+        r = kIOReturnBadArgument;
+        IOLog("PhxBringup: TMR of 0x%x bytes refused (cap 0x%llx, VRAM %llu MiB)\n", size,
+              (unsigned long long)PHX_VRAM_TMR_CAP, (unsigned long long)(fbSize >> 20));
     } else if (op == 1) {
-        uint32_t size = arg ? arg : 0x400000u;
-        if (size > PHX_VRAM_TMR_CAP)
-            size = PHX_VRAM_TMR_CAP;
         tmrSize = size;
         // psp_gfx_cmd_setup_tmr (Linux psp_prep_tmr_cmd_buf): buf_phy_addr = TMR MC address, buf_size,
         // bitfield(virt_phy_addr=1 => 0x2), system_phy_addr = the REAL system-physical address of the TMR
@@ -2456,6 +2578,8 @@ IOReturn PhxBringup::newUserClient(task_t owningTask, void *securityID, UInt32 t
         sysctl_register_oid(&sysctl__debug_phx_cgpg);
         sysctl_register_oid(&sysctl__debug_phx_wait_spin_us);
         sysctl_register_oid(&sysctl__debug_phx_fence_irq);
+        sysctl_register_oid(&sysctl__debug_phx_pm_cycle);
+        sysctl_register_oid(&sysctl__debug_phx_pm_state);
         sysctl_register_oid(&sysctl__debug_phx_irq_state);
         sysctl_register_oid(&sysctl__debug_phx_irq_count);
         sysctl_register_oid(&sysctl__debug_phx_irq_wakeups);
@@ -3412,6 +3536,8 @@ IOReturn IOAccelPhxNativeClient::doSubmit(IOExternalMethodArguments *a) {
         a->scalarOutput[0] = seq;
         return kIOReturnSuccess;
     }
+    if (owner->gpuWasAdopted())
+        return kIOReturnNotReady;   // the GPU was driven and is gone: never report work it did not run as finished
     // E1: no GPU behind the call; the submission retires at once, as in the mock.
     const uint64_t seq = ++emitted;
     if (fb)
@@ -3770,6 +3896,8 @@ IOReturn IOAccelPhxNativeClient::doWaitSeq(IOExternalMethodArguments *a) {
         a->scalarOutput[2] = em;
         return kIOReturnSuccess;
     }
+    if (owner->gpuWasAdopted())
+        return kIOReturnNotReady;
     a->scalarOutput[0] = 0;   // not busy: E1 retires every submission at once
     a->scalarOutput[1] = em;
     a->scalarOutput[2] = em;

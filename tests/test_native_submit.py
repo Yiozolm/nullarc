@@ -50,7 +50,9 @@ struct PhxBringup {
     unsigned packetWrites=0,registerWrites=0;
     PhxBringup(){gq[0].ready=true;gq[0].ringDw=1024;}
     bool vmHealthy()const{return !fault;}
-    bool gpuReady()const{return true;}
+    bool present=true,adopted=true;
+    bool gpuReady()const{return present;}
+    bool gpuWasAdopted()const{return adopted;}
     bool debugEnabled()const{return false;}
     uint64_t gpuRetiredLocked()const{return 0;}
     uint64_t gpuRetired()const{return 0;}
@@ -126,6 +128,11 @@ int main() {
     assert(allocations==1 && md.refs==2 && client.pendingFences.head);
     auto *f=client.pendingFences.take(1);f->memory->release();IOFree(f,sizeof(*f));
     assert(!allocations && md.refs==1 && !client.pendingFences.head);
+    // a GPU that was driven and is gone fails the submission; only one never driven retires it at once (E1)
+    PhxBringup gone;gone.present=false;client.owner=&gone;destination=0;args.scalarOutput[0]=999;
+    assert(client.doSubmit(&args)==kIOReturnNotReady && client.emitted==1 && !destination && args.scalarOutput[0]==999);
+    gone.adopted=false;
+    assert(client.doSubmit(&args)==0 && client.emitted==2 && destination==2 && args.scalarOutput[0]==2);
 }
 '''
         with tempfile.TemporaryDirectory() as tmp:

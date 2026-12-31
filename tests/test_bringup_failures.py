@@ -24,7 +24,8 @@ elif name=='ioreg':
         print('class '+ ('PhxAMDFB' if 'PhxAMDFB' in args else 'NMXAccel' if 'NMXAccel' in args else 'IOFramebuffer'))
     else: print('class IONDRVFramebuffer')
     print('\"phx-build\" = 34')
-elif name=='phxctl': print('loadfw result' if args[0]=='loadfw' else 'ok')
+elif name=='phxctl' and args[0]=='vram': print('\nvram+0x%08x: %s' % (int(args[1],0), os.environ['BOOT_TMR']))
+elif name=='phxctl': print('loadfw fw -> kr 0x00000000  status '+os.environ['BOOT_FW_STATUS'] if args[0]=='loadfw' else 'ok')
 elif name=='mesboot': print('compute: ready')
 if command==os.environ.get('BOOT_FAIL') or (name=='phxctl' and args[0]=='loadfw' and os.environ.get('BOOT_FAIL')=='loadfw'): sys.exit(7)
 if name=='kill': sys.exit(int(os.environ.get('KILL_STATUS','0')))
@@ -32,7 +33,8 @@ if name=='kill': sys.exit(int(os.environ.get('KILL_STATUS','0')))
 
 
 class BringupFailureTest(unittest.TestCase):
-    def run_script(self, name, fail='', kill_status=0, boot_full_status=0, m2=False, arming=False, layout=None):
+    def run_script(self, name, fail='', kill_status=0, boot_full_status=0, m2=False, arming=False, layout=None,
+                   tmr='04000000', fw_status='0x00000000'):
         with tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp)
             gpu = base / 'gpu'
@@ -64,10 +66,12 @@ class BringupFailureTest(unittest.TestCase):
             result = subprocess.run(['bash', str(path),'kiqsched'],capture_output=True,text=True,timeout=10,
                                     env=dict(os.environ,PATH=str(commands)+':/usr/bin:/bin',BOOT_TEST=str(base),
                                              BOOT_FAIL=fail,KILL_STATUS=str(kill_status),BOOT_M2=str(int(m2)),
+                                             BOOT_TMR=tmr,BOOT_FW_STATUS=fw_status,
                                              BOOT_FB_LAYOUT=json.dumps(layout if layout is not None else {
                                                  'phx-fb-phys': 0x6A04000000, 'phx-fb-mc-base': 0x8000000000,
                                                  'phx-fb-size': 0x20000000, 'phx-fb-aper-len': 0x10000000})))
             events = [json.loads(s) for s in (base/'events').read_text().splitlines()]
+            self.output = result.stdout + result.stderr
             return result.returncode, events, (base/'reached').exists()
 
     def test_tmr_uses_captured_physical_and_mc_addresses(self):
@@ -85,6 +89,43 @@ class BringupFailureTest(unittest.TestCase):
                                (mc + 0x8000000) >> 32, 0x4000000, 2,
                                (physical + 0x8000000) & 0xffffffff,
                                (physical + 0x8000000) >> 32], commands)
+
+    def test_tmr_has_the_size_load_toc_asks_for(self):
+        rc, events, _ = self.run_script('bringup5.sh', tmr='04a00000')
+        self.assertEqual(rc, 0)
+        commands = [args for name, args in events if name == 'phxctl']
+        toc = next(i for i, args in enumerate(commands) if args[:2] == ['raw', '0x20'])
+        # resp.tmr_size, in the command buffer of the ring created above
+        ring = next(int(args[2], 0) for args in commands if args[:2] == ['psp', 'create'])
+        self.assertEqual([int(a, 0) for a in commands[toc + 1][1:]], [ring + 0x4000 + 864 + 16, 1])
+        self.assertEqual(commands[toc + 2][:2], ['raw', '0x5'])
+        self.assertEqual(int(commands[toc + 2][4], 0), 0x4A00000)
+
+    def test_implausible_tmr_size_stops_before_setup_without_a_reboot(self):
+        # zero, too small, unaligned, over the cap, unreadable, and past the end of a 192 MiB carve-out
+        small = {'phx-fb-phys': 0x6A04000000, 'phx-fb-mc-base': 0x8000000000,
+                 'phx-fb-size': 0xC000000, 'phx-fb-aper-len': 0x10000000}
+        for tmr, layout in (('00000000', None), ('00001000', None), ('04a00800', None), ('08001000', None),
+                            ('error', None), ('04a00000', small)):
+            with self.subTest(tmr=tmr, layout=layout):
+                rc, events, _ = self.run_script('bringup5.sh', tmr=tmr, layout=layout)
+                self.assertEqual(rc, 1)
+                self.assertFalse(any(name == 'phxctl' and (args[:2] == ['raw', '0x5'] or args[0] in ('loadfw', 'autoload', 'smu'))
+                                     for name, args in events))
+                self.assertEqual(sum(name == 'kill' for name, args in events), 1)
+
+    def test_refused_firmware_stops_before_the_smu_without_a_reboot(self):
+        rc, events, _ = self.run_script('bringup5.sh', fw_status='0xffff000b')
+        self.assertEqual(rc, 1)
+        self.assertEqual(sum(name == 'phxctl' and args[0] == 'loadfw' for name, args in events), 17)
+        self.assertFalse(any(name == 'phxctl' and args[0] in ('autoload', 'smu') for name, args in events))
+        self.assertEqual(sum(name == 'kill' for name, args in events), 1)
+
+    def test_full_reports_why_bringup_stopped(self):
+        rc, events, _ = self.run_script('full.sh', tmr='00000000')
+        self.assertEqual(rc, 1)
+        self.assertIn('bringup5 failed: LOAD_TOC gave an implausible TMR size', self.output)
+        self.assertFalse(any(name == 'mesboot' for name, args in events))
 
     def test_invalid_layout_aborts_before_hardware_or_watchdog(self):
         valid = {'phx-fb-phys': 0x17E0000000, 'phx-fb-mc-base': 0x8000000000,

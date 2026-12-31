@@ -774,10 +774,16 @@ public:
         const bool odmActive = (r[0x4f8bu] & 0x3u) != 0u;
         const uint32_t origReq = r[0x3555u];
         if ((origReq & 1u) == 0u) r[0x3555u] = 1u;
-        const uint32_t domainsSingle[] = { 0x3544u, 0x3546u, 0x3549u, 0x354bu, 0x354du, 0x354fu }; // HUBP1/3, DPP1/3, DSC0..3
-        const uint32_t domainsOdm[] = { 0x354du, 0x354fu }; // DSC2..3 only
-        const uint32_t *list = odmActive ? domainsOdm : domainsSingle;
-        const unsigned cnt = odmActive ? 2u : 6u;
+        // Without ODM the panel can still run on DSC0 (edp-dsc120-test.py --mode single): a DSC whose output the OPP
+        // takes (DSCRMn_DSCRM_DSC_FORWARD_CONFIG bit 0, DSCRM_DSC_FORWARD_EN; in the OPP block, readable with the DSC
+        // gated) is never gated. Powering on skips nothing.
+        uint32_t list[6];
+        unsigned cnt = 0, kept = 0;
+        if (!odmActive) { list[cnt++] = 0x3544u; list[cnt++] = 0x3546u; } // HUBP1/3, DPP1/3
+        for (unsigned d = odmActive ? 2u : 0u; d < 4u; d++) {
+            if (enable && (r[0x4f24u + d] & 1u)) { kept |= 1u << d; continue; }
+            list[cnt++] = 0x3549u + d * 2u; // DSC0..3
+        }
         const uint32_t wantSts = enable ? 2u : 0u;
         unsigned ok = 0;
         for (unsigned i = 0; i < cnt; i++) {
@@ -796,7 +802,8 @@ public:
         }
         if ((origReq & 1u) == 0u) r[0x3555u] = 0u;
         gDrrDcnPg = enable ? 1 : 0;
-        PFBLOG("DCN PG: unused blocks %s (odmActive=%d, settled=%u/%u)", enable ? "gated" : "powered", odmActive ? 1 : 0, ok, cnt);
+        PFBLOG("DCN PG: unused blocks %s (odmActive=%d, DSCs in use 0x%x, settled=%u/%u)", enable ? "gated" : "powered",
+               odmActive ? 1 : 0, kept, ok, cnt);
         IOLockUnlock(fDrrLock);
         return kIOReturnSuccess;
     }

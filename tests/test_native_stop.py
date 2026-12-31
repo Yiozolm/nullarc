@@ -44,6 +44,7 @@ int sysctl__debug_phx_hang_ms, sysctl__debug_phx_hang_kills, sysctl__debug_phx_h
 int sysctl__debug_phx_gfxoff, sysctl__debug_phx_gfxoff_delay_ms, sysctl__debug_phx_gfxoff_active;
 int sysctl__debug_phx_gfxoff_entries, sysctl__debug_phx_gfxoff_exits, sysctl__debug_phx_cgpg;
 int sysctl__debug_phx_wait_spin_us, sysctl__debug_phx_fence_irq, sysctl__debug_phx_irq_state;
+int sysctl__debug_phx_pm_cycle, sysctl__debug_phx_pm_state;
 int sysctl__debug_phx_irq_count, sysctl__debug_phx_irq_wakeups, sysctl__debug_phx_irq_polls;
 int sysctl__debug_phx_irq_overflows, sysctl__debug_phx_irq_last_wptr;
 int sysctl__debug_phx_async_retire, sysctl__debug_phx_vm_huge;
@@ -63,7 +64,7 @@ struct PhxBringup : IOService {
     bool stopped=false;
     bool isStopped() const { return __atomic_load_n(&stopped,__ATOMIC_ACQUIRE); }
     Lock gpuMutex, smuMutex; Lock *gpuLock=&gpuMutex, *smuLock=&smuMutex;
-    Lock *gfxOffLock=nullptr, *waitLock=nullptr;
+    Lock *gfxOffLock=nullptr, *waitLock=nullptr, *pmLock=nullptr;
     uint32_t waitGen=0;
     IrqSrc *irqSrc=nullptr;
     IrqWorkLoop *irqWorkLoop=nullptr;
@@ -79,7 +80,8 @@ struct PhxBringup : IOService {
     void retain() { retains++; }
     void clearRing() { clears++; }
     void ihDisableLocked() {}
-    void PMstop() { pmStops++; }
+    // before anything setPowerState() uses is freed, and outside lifecycleLock
+    void PMstop() { pmStops++; assert(gpuLock && mmio && !writer); }
     bool beginAccess();
     void endAccess();
     void stop(IOService *);
@@ -103,7 +105,7 @@ int main() {
     assert(active.retains==1 && !active.resource.releases && !lockFrees);
     assert(active.fbAper && active.mmio && active.gpuLock && active.vm[0].chunk[0]);
     assert(!active.hangCall && active.hangStop && active.superStops==1);
-    assert(cancelCalls==1 && callFrees==1);
+    assert(cancelCalls==1 && callFrees==1 && active.pmStops==1);
     active.stop(nullptr);
     assert(active.retains==1 && active.superStops==1);
     PhxBringup debug;
@@ -112,9 +114,10 @@ int main() {
     assert(debug.retains==1 && !debug.resource.releases && debug.sysBuf);
     PhxBringup idle;
     idle.vm[0].chunk[0]=&idle.resource;
+    Lock pmMutex; idle.pmLock=&pmMutex;
     idle.stop(nullptr);
-    assert(!idle.retains && idle.resource.releases==5 && lockFrees==2);
-    assert(!idle.fbAper && !idle.mmio && !idle.gpuLock);
+    assert(!idle.retains && idle.resource.releases==5 && lockFrees==3 && idle.pmStops==1);
+    assert(!idle.fbAper && !idle.mmio && !idle.gpuLock && !idle.pmLock);
     assert(!idle.beginAccess() && idle.superStops==1);
     PhxBringup allocationFailure;
     allocationFailure.lifecycleLock=nullptr;
