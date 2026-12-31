@@ -61,6 +61,7 @@ test: $(TESTS) test-panel-timing
 	python3 tests/test_native_power.py
 	python3 tests/test_native_tmr.py
 	python3 tests/test_dcn_unused_pg.py
+	python3 tests/test_surface_keep.py
 	python3 tests/test_install_safety.py
 	python3 tests/test_release_pci_matches.py
 	python3 tests/test_ue200watch.py

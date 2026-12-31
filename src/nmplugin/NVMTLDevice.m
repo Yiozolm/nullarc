@@ -995,16 +995,33 @@ static char nvmtl_surface_cache_key, nvmtl_surface_keep_key;
 // image uploaded from the surface's memory rather than the image the previous pass wrote. CoreAnimation's flatten cache
 // does the same every frame, and each new wrapper imported 0.5-4 MB again (wired, GPU-mapped, unmapped, freed: ~2.5 per
 // frame, a sixth of WindowServer's frame time, 2026-10-21). The backing holds the surface, so its ID cannot be reused
-// while the entry stands; entries whose surface only the backing still holds are dropped at the next insert.
-// Called under @synchronized(device).
+// while the entry stands. Both functions are called under @synchronized(device).
 static void nvmtl_surface_keep(id dev, NSString *key, NVMTLTexture *t) {
     NSMutableDictionary *keep = objc_getAssociatedObject(dev, &nvmtl_surface_keep_key);
     if (!keep) { keep = [NSMutableDictionary new]; objc_setAssociatedObject(dev, &nvmtl_surface_keep_key, keep, OBJC_ASSOCIATION_RETAIN_NONATOMIC); }
-    for (NSString *k in keep.allKeys) {
-        NVMTLTexture *b = keep[k];
-        if (!b->_surf || CFGetRetainCount(b->_surf) <= 1) [keep removeObjectForKey:k];
-    }
     keep[key] = t;
+}
+// Drops the backings of every surface that only backings still hold, before a new one is allocated: a sweep after a
+// successful allocation never ran again once memory was full. One surface can have several backings (one per plane, pixel
+// format or framebufferOnly), each holding it once, so its retain count is compared with their number. Compared with 1,
+// no video frame was ever let go: 24 MB for each 4K 10-bit one, until WindowServer had no memory left for a texture and
+// aborted, ending the session (2026-12-31, B-71).
+static void nvmtl_surface_sweep(id dev) {
+    NSMutableDictionary *keep = objc_getAssociatedObject(dev, &nvmtl_surface_keep_key);
+    if (!keep.count) return;
+    CFMutableDictionaryRef held = CFDictionaryCreateMutable(NULL, 0, NULL, NULL);   // surface -> its backings in keep
+    if (!held) return;
+    for (NSString *k in keep) {
+        NVMTLTexture *b = keep[k];
+        if (b->_surf) CFDictionarySetValue(held, b->_surf, (const void *)((uintptr_t)CFDictionaryGetValue(held, b->_surf) + 1));
+    }
+    NSMutableArray *dead = [NSMutableArray new];
+    for (NSString *k in keep) {
+        NVMTLTexture *b = keep[k];
+        if (!b->_surf || CFGetRetainCount(b->_surf) <= (CFIndex)(uintptr_t)CFDictionaryGetValue(held, b->_surf)) [dead addObject:k];
+    }
+    CFRelease(held);
+    [keep removeObjectsForKeys:dead];
 }
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)d iosurface:(IOSurfaceRef)surf plane:(NSUInteger)plane {
     @synchronized(self) {
@@ -1048,6 +1065,7 @@ static void nvmtl_surface_keep(id dev, NSString *key, NVMTLTexture *t) {
             return alias;
         }
     }
+    if (key) nvmtl_surface_sweep(self);
     if (nvmtl_surface_image_create(t, surf, plane, (uint32_t)w, (uint32_t)h, vkf, bpp, a8, wantStex)) {
         nvlog("newTextureWithDescriptor:iosurface:plane: image create FAILED (%zux%zu)", w, h); return nil; }
     t->_q = nvmtl_device_queue();
