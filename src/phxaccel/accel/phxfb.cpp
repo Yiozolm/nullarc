@@ -23,6 +23,7 @@
 #include "nvrm_vram_abi.h"
 #include "nvrm_gpuva_abi.h"
 #include "phx_panel_timing.h"
+#include "phx_edp_dsc120.h"
 
 void phxAgdcInstall();   // phxagdc.cpp: the AppleGraphicsDeviceControl that reports this panel (debug.phxagdc)
 void phxAgdcRemove();
@@ -68,6 +69,9 @@ static int phxfb_drr_sysctl SYSCTL_HANDLER_ARGS;
 static int phxfb_boost_hz_sysctl SYSCTL_HANDLER_ARGS;
 static int phxfb_drr_recal_sysctl SYSCTL_HANDLER_ARGS;
 static int phxfb_dcn_pg_sysctl SYSCTL_HANDLER_ARGS;
+static int phxfb_dsc120_sysctl SYSCTL_HANDLER_ARGS;
+static int phxfb_wake_test_sysctl SYSCTL_HANDLER_ARGS;
+static int gPanelStep = 0, gPanelMs = 0, gPanelRestores = 0;
 
 SYSCTL_INT(_debug, OID_AUTO, phxfb_vbl_staged, CTLFLAG_RW | CTLFLAG_LOCKED, &gVblStaged, 0,
            "1 = the VBL tick is armed early and re-armed until its deadline (little coalescing slop), 0 = one plain deadline");
@@ -107,6 +111,17 @@ SYSCTL_PROC(_debug, OID_AUTO, phxfb_drr_recalibrate, CTLTYPE_INT | CTLFLAG_RW | 
 SYSCTL_PROC(_debug, OID_AUTO, phxfb_dcn_pg, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN,
             NULL, 0, phxfb_dcn_pg_sysctl, "I",
             "1 = power-gate unused DCN 3.1.4 planes/DSC blocks (DC_IP_REQUEST_CNTL + DOMAIN_POWER_GATE), 0 = power on");
+SYSCTL_PROC(_debug, OID_AUTO, phxfb_dsc120, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN,
+            NULL, 0, phxfb_dsc120_sysctl, "I",
+            "1 = the panel runs at 120 Hz (ODM 2:1, DSC); write 1 = switch it from the firmware's mode, 0 = back, if the driver switched it");
+SYSCTL_PROC(_debug, OID_AUTO, phxfb_wake_test, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN,
+            NULL, 0, phxfb_wake_test_sysctl, "I",
+            "write 1 = display off, back to the firmware's mode as after S4, display on: tries the way back to 120 Hz without a sleep");
+SYSCTL_INT(_debug, OID_AUTO, phxfb_panel_step, CTLFLAG_RD | CTLFLAG_LOCKED, &gPanelStep, 0,
+           "how the last switch to 120 Hz ended (EdpStep: 0 = done, 1 = not this panel in the firmware's mode, 2..6 = failed, undone)");
+SYSCTL_INT(_debug, OID_AUTO, phxfb_panel_ms, CTLFLAG_RD | CTLFLAG_LOCKED, &gPanelMs, 0, "and how long it took");
+SYSCTL_INT(_debug, OID_AUTO, phxfb_panel_restores, CTLFLAG_RD | CTLFLAG_LOCKED, &gPanelRestores, 0,
+           "wakes after which the panel had lost its mode and got it back");
 int phxSpawnHdmi(int enable);
 static int phxfb_hdmi_sysctl SYSCTL_HANDLER_ARGS;
 SYSCTL_PROC(_debug, OID_AUTO, phxfb_hdmi, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN,
@@ -155,7 +170,10 @@ static struct sysctl_oid *const kFbOids[] = { &sysctl__debug_phxfb_alias, &sysct
                                               &sysctl__debug_phxfb_drr_max_hz, &sysctl__debug_phxfb_drr_cur_hz,
                                               &sysctl__debug_phxfb_drr_idle_ms, &sysctl__debug_phxfb_drr_transitions,
                                               &sysctl__debug_phxfb_boost_hz, &sysctl__debug_phxfb_drr_recalibrate,
-                                              &sysctl__debug_phxfb_dcn_pg, &sysctl__debug_phxfb_hdmi,
+                                              &sysctl__debug_phxfb_dcn_pg, &sysctl__debug_phxfb_dsc120,
+                                              &sysctl__debug_phxfb_wake_test, &sysctl__debug_phxfb_panel_step,
+                                              &sysctl__debug_phxfb_panel_ms, &sysctl__debug_phxfb_panel_restores,
+                                              &sysctl__debug_phxfb_hdmi,
                                               &sysctl__debug_phxfb_zerocopy, &sysctl__debug_phxfb_zc_state,
                                               &sysctl__debug_phxfb_zc_flips, &sysctl__debug_phxfb_zc_fallbacks,
                                               &sysctl__debug_phxfb_zc_slot_maps, &sysctl__debug_phxfb_zc_flip_us,
@@ -214,7 +232,19 @@ private:
     bool fBoostSaved = false, fMsaIgnoreSet = false;
     uint32_t fOrigDtoPhase = 0, fOrigDtoModulo = 0, fOrigDppParam = 0, fOrigDppCtrl = 0;
 
-    // DCN 3.1.4 Zero-Copy flat GART state (strictly guarded by fZcLock; never nested with fDrrLock)
+    // Display power and the panel's mode. fPowerLock is the outermost (fPowerLock -> fZcLock -> fDrrLock); switchPanel()
+    // alone holds all three.
+    IOLock *fPowerLock = nullptr;
+    phx::EdpDsc120 fEdp;
+    struct PanelMode {
+        uint32_t odm, dto;
+        bool dsc120;
+        bool dead() const { return odm == 0xFFFFFFFFu; }
+        bool operator!=(const PanelMode &m) const { return odm != m.odm || dto != m.dto; }
+    } fSleepMode = {};
+    bool fPmSlept = false;             // between systemPower(false) and systemPower(true): the power may have been cut
+
+    // DCN 3.1.4 Zero-Copy flat GART state (guarded by fZcLock)
     static constexpr uint64_t kDcnGartVa         = 0x7FFF00000000ull;
     static constexpr uint32_t kDcnGartSlots      = 4u;
     static constexpr uint64_t kDcnGartSlotBytes  = 0x02000000ull; // 32 MiB per slot (8192 pages)
@@ -662,16 +692,21 @@ public:
         IOLockUnlock(fDrrLock);
     }
 
+    // The panel must ignore the stream's timing data (MSA) while V_TOTAL moves.
+    void msaIgnoreLocked() {
+        uint8_t b = 0;
+        if (!fMsaIgnoreSet && auxXfer(9, 0x107, &b, 1) == 1) {
+            fOrigDpcd107 = b;
+            uint8_t nb = (uint8_t)(b | 0x80u);
+            if (auxXfer(8, 0x107, &nb, 1) >= 0) fMsaIgnoreSet = true;
+        }
+    }
+
     IOReturn setDrrEnabled(bool enable) {
         if (!fDrrLock || !fMmio || !fVTotal) return kIOReturnNotReady;
         IOLockLock(fDrrLock);
         if (enable) {
-            uint8_t b = 0;
-            if (!fMsaIgnoreSet && auxXfer(9, 0x107, &b, 1) == 1) {
-                fOrigDpcd107 = b;
-                uint8_t nb = (uint8_t)(b | 0x80u);
-                if (auxXfer(8, 0x107, &nb, 1) >= 0) fMsaIgnoreSet = true;
-            }
+            msaIgnoreLocked();
             gDrrEnable = 1;
             drrApplyTargetLocked(fBlDark ? drrIdleTargetMilliHz() : drrActiveTargetMilliHz(), fBlDark);
             PFBLOG("DRR: enabled (base=%u.%03u Hz, range=%d..%d Hz, msa_ignore=%d)",
@@ -806,6 +841,154 @@ public:
                odmActive ? 1 : 0, kept, ok, cnt);
         IOLockUnlock(fDrrLock);
         return kIOReturnSuccess;
+    }
+
+    // ---- The panel's 120 Hz mode, at boot and after a sleep that cut the power (phx_edp_dsc120.h) ----------------
+private:
+    struct EdpIo {
+        PhxAMDFB &fb;
+        volatile uint32_t *r;
+        uint32_t rd(uint32_t reg) { return r[reg]; }
+        // Read back like the tool's writes, and about as slow: nobody has tried this sequence faster.
+        void wr(uint32_t reg, uint32_t v) { r[reg] = v; (void)r[reg]; IODelay(20); }
+        void usleep(uint32_t us) { if (us >= 1000) IOSleep((us + 999) / 1000); else IODelay(us); }
+        bool dpcdRead(uint32_t a, uint8_t &b) {
+            for (int i = 0; i < 6; i++) { if (fb.auxXfer(9, a, &b, 1) == 1) return true; IOSleep(20); }
+            return false;
+        }
+        bool dpcdWrite(uint32_t a, uint8_t b) {
+            for (int i = 0; i < 6; i++) { if (fb.auxXfer(8, a, &b, 1) >= 0) return true; IOSleep(20); }
+            return false;
+        }
+    };
+    bool panelReady() const { return fPowerLock && fZcLock && fDrrLock && fMmio && fMmio->getLength() >= phx::EdpDsc120::kRegs * 4u; }
+
+    PanelMode panelMode() {
+        EdpIo io{*this, (volatile uint32_t *)fMmio->getVirtualAddress()};
+        return { io.rd(0x4f8bu), io.rd(0x141u), phx::EdpDsc120::isOn(io) };
+    }
+
+    // fPowerLock held, no zero-copy frame on the panel
+    IOReturn switchPanel(bool on) {
+        IOLockLock(fZcLock);
+        if (__atomic_load_n(&gPhxZcMode, __ATOMIC_ACQUIRE) != 0 || fZcFlipped) { IOLockUnlock(fZcLock); return kIOReturnBusy; }
+        fZcHwReady = fZcSavedOrig = fZcPipeAptInit[0] = fZcPipeAptInit[1] = false;   // they depend on the number of pipes
+        IOLockLock(fDrrLock);
+        fBoostSaved = false;                 // the clock setBoostHz() would go back to
+        gDrrBoostHz = 0;
+        volatile uint32_t *r = (volatile uint32_t *)fMmio->getVirtualAddress();
+        EdpIo io{*this, r};
+        const uint64_t t0 = mach_absolute_time();
+        phx::EdpStep step = phx::EdpStep::Done;
+        if (on) {
+            r[0x4ff3u] = 0u; r[0x4ff0u] = 0u; r[0x4ff1u] = 0u;
+            step = fEdp.enter(io);
+        } else {
+            fEdp.leave(io);
+        }
+        uint64_t ns; absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+        IOLockUnlock(fDrrLock);
+        IOLockUnlock(fZcLock);
+        const int ms = (int)(ns / 1000000ull);
+        if (on) { gPanelStep = (int)step; gPanelMs = ms; }
+        PFBLOG("panel: %s, step %d, %d ms", !on ? "back in the firmware's mode" : step == phx::EdpStep::Done ? "120 Hz" : "120 Hz FAILED",
+               (int)step, ms);
+        return step == phx::EdpStep::Done ? kIOReturnSuccess : step == phx::EdpStep::NotFirmwareMode ? kIOReturnUnsupported : kIOReturnIOError;
+    }
+
+    // The boot order is GPU first, then the panel. PhxBringup wakes on a thread of its own and takes about 0.7 s.
+    void waitForGpu() {
+        OSIterator *it = fPCI ? fPCI->getChildIterator(gIOServicePlane) : nullptr;
+        if (!it) return;
+        while (OSObject *o = it->getNextObject()) {
+            IOService *svc = OSDynamicCast(IOService, o);
+            if (!svc || !svc->getProperty("phx-fb-phys")) continue;
+            int ms = 0;
+            for (; ms < 4000 && svc->getPowerState() == 0; ms += 10) IOSleep(10);
+            if (ms) PFBLOG("panel: waited %d ms for the GPU%s", ms, ms < 4000 ? "" : ", which is still asleep");
+            break;
+        }
+        it->release();
+    }
+
+    // After a system sleep, with the display still dark. S4 cuts the display engine's and the panel's power, and the
+    // firmware lights the panel in its own mode again; a sleep that was given up leaves everything as it was.
+    void resyncAfterSleep() {
+        if (!panelReady()) return;
+        volatile uint32_t *r = (volatile uint32_t *)fMmio->getVirtualAddress();
+        const PanelMode now = panelMode();
+        if (now.dead() || fSleepMode.dead()) { PFBLOG("panel: the display engine does not answer after the sleep"); return; }
+        const bool moved = now != fSleepMode;
+        uint8_t b = 0;
+        IOLockLock(fDrrLock);
+        const bool lost = moved || (gDrrDcnPg && ((r[0x3550u] >> 30) & 3u) != 2u) ||   // DSC3 is gated in every mode
+                          (fMsaIgnoreSet && auxXfer(9, 0x107, &b, 1) == 1 && !(b & 0x80u));
+        IOLockUnlock(fDrrLock);
+        if (!lost) return;
+        PFBLOG("panel: power was cut (ODM 0x%x -> 0x%x, clock %u -> %u)", fSleepMode.odm, now.odm, fSleepMode.dto, now.dto);
+        waitForGpu();
+        if (fBacklight) backlightWrite(0);   // the firmware lit it
+        IOLockLock(fZcLock);
+        zcReleaseAllSlotsLocked();           // their page table is gone
+        fZcHwReady = fZcSavedOrig = fZcPipeAptInit[0] = fZcPipeAptInit[1] = false;
+        if (moved && zcReadBringupLayoutLocked() && zcReadEarliestInuse(r, 0) != fZcFbMcBase) {
+            PFBLOG("panel: the firmware shows 0x%llx, not our surface", (unsigned long long)zcReadEarliestInuse(r, 0));
+            fZcFlipped = true;
+            zcReturnHomeLocked(false);
+        }
+        IOLockUnlock(fZcLock);
+        if (moved && fSleepMode.dsc120 && switchPanel(true) == kIOReturnSuccess)
+            OSIncrementAtomic((volatile SInt32 *)&gPanelRestores);
+        else if (moved)
+            recalibrateBase();               // the firmware's 48 Hz then
+        if (gDrrDcnPg) setDcnUnusedPg(true);
+        IOLockLock(fDrrLock);
+        fMsaIgnoreSet = false;
+        if (gDrrEnable) msaIgnoreLocked();
+        IOLockUnlock(fDrrLock);
+        fSleepMode = panelMode();
+    }
+
+public:
+    bool panelIsDsc120() { return panelReady() && panelMode().dsc120; }
+
+    // debug.phxfb_dsc120: what the boot script otherwise asks redmibook-edp-dsc120 --persist --recalibrate for
+    IOReturn setDsc120(bool on) {
+        if (!panelReady()) return kIOReturnNotReady;
+        IOLockLock(fPowerLock);
+        IOReturn kr = kIOReturnSuccess;
+        if (panelMode().dsc120 != on) {
+            kr = fBlDark || fPmSlept ? kIOReturnBusy : !on && !fEdp.canLeave() ? kIOReturnUnsupported : switchPanel(on);
+            if (kr == kIOReturnSuccess || kr == kIOReturnIOError) {   // an I/O error: tried and undone
+                if (gDrrDcnPg || (on && kr == kIOReturnSuccess)) setDcnUnusedPg(true);
+                recalibrateBase();
+                IOLockLock(fDrrLock);
+                fMsaIgnoreSet = false;
+                if (gDrrEnable) msaIgnoreLocked();
+                IOLockUnlock(fDrrLock);
+            }
+        }
+        IOLockUnlock(fPowerLock);
+        return kr;
+    }
+
+    // debug.phxfb_wake_test: S4 as the display sees it, without the sleep
+    IOReturn wakeTest() {
+        if (!panelReady()) return kIOReturnNotReady;
+        IOLockLock(fPowerLock);
+        IOReturn kr = kIOReturnBusy;
+        if (!fBlDark && !fPmSlept && fEdp.canLeave() && panelMode().dsc120) {
+            const int before = gPanelRestores;
+            displayPowerLocked(false);
+            fSleepMode = panelMode();
+            fPmSlept = true;
+            kr = switchPanel(false);
+            displayPowerLocked(true);
+            fPmSlept = false;
+            if (kr == kIOReturnSuccess && gPanelRestores == before) kr = kIOReturnIOError;
+        }
+        IOLockUnlock(fPowerLock);
+        return kr;
     }
 
     // ---- DCN 3.1.4 Zero-Copy Flat GART Engine (Track P1) -----------------------------------------------
@@ -1384,7 +1567,32 @@ public:
         return backlightWrite(level);
     }
     void displayPower(bool on) {
+        if (fPowerLock) IOLockLock(fPowerLock);
+        displayPowerLocked(on);
+        if (fPowerLock) IOLockUnlock(fPowerLock);
+    }
+    // The system's sleep and wake, from setPowerState() or the family's kIOPowerAttribute, whichever comes, or both.
+    void systemPower(bool on) {
+        if (fPowerLock) IOLockLock(fPowerLock);
+        if (!on) {
+            displayPowerLocked(false);
+            if (!fPmSlept && panelReady()) fSleepMode = panelMode();
+            fPmSlept = true;
+        } else {
+            // somebody turned the display on again before the power went, or before it was back: put the mode right now
+            if (fPmSlept && !fBlDark && panelReady() && panelMode() != fSleepMode) {
+                const uint32_t level = fBlSaved;
+                displayPowerLocked(false);
+                fBlSaved = level;            // not the firmware's
+            }
+            displayPowerLocked(true);
+            if (!panelReady() || !panelMode().dead()) fPmSlept = false;
+        }
+        if (fPowerLock) IOLockUnlock(fPowerLock);
+    }
+    void displayPowerLocked(bool on) {
         if (on == !fBlDark) return;
+        if (on && fPmSlept) resyncAfterSleep();
         if (!on) {
             if (fZcLock) {
                 IOLockLock(fZcLock);
@@ -1591,7 +1799,7 @@ public:
     // power and connection answers: acknowledge at once, never queue on the controller thread.
     // On wake, deliver DidWake, set pagingState, and wake WindowServer sleeping on fServerConnect.
     IOReturn setPowerState(unsigned long ordinal, IOService *) override {
-        displayPower(ordinal != 0);
+        systemPower(ordinal != 0);
         if (ordinal) {
             if (!pagingState && fSysSlept) { fSysSlept = false; familyDidWake(); }
             else handleEvent(kIOFBNotifyDidPowerOn);
@@ -1605,7 +1813,7 @@ public:
         trace("attr", attribute, value);
         if (attribute == kIOWindowServerActiveAttribute) return kIOReturnSuccess;
         if (attribute == kIOPowerAttribute) {
-            displayPower(value != 0);
+            systemPower(value != 0);
             if (value) {
                 if (!pagingState && fSysSlept) { fSysSlept = false; familyDidWake(); }
                 else handleEvent(kIOFBNotifyDidPowerOn);
@@ -2159,6 +2367,29 @@ static int phxfb_dcn_pg_sysctl SYSCTL_HANDLER_ARGS
     return gPhxPrimaryFB->setDcnUnusedPg(v != 0) == kIOReturnSuccess ? 0 : EIO;
 }
 
+static int phxfb_dsc120_sysctl SYSCTL_HANDLER_ARGS
+{
+    if (!gPhxPrimaryFB) return ENXIO;
+    int v = gPhxPrimaryFB->panelIsDsc120() ? 1 : 0;
+    int err = sysctl_handle_int(oidp, &v, 0, req);
+    if (err || !req->newptr) return err;
+    if (v != 0 && v != 1) return EINVAL;
+    if (!gPhxPrimaryFB) return ENXIO;
+    const IOReturn kr = gPhxPrimaryFB->setDsc120(v != 0);
+    return kr == kIOReturnSuccess ? 0 : kr == kIOReturnBusy ? EBUSY : kr == kIOReturnUnsupported ? ENOTSUP : EIO;
+}
+
+static int phxfb_wake_test_sysctl SYSCTL_HANDLER_ARGS
+{
+    int v = 0;
+    int err = sysctl_handle_int(oidp, &v, 0, req);
+    if (err || !req->newptr) return err;
+    if (v != 1) return EINVAL;
+    if (!gPhxPrimaryFB) return ENXIO;
+    const IOReturn kr = gPhxPrimaryFB->wakeTest();
+    return kr == kIOReturnSuccess ? 0 : kr == kIOReturnBusy ? EBUSY : EIO;
+}
+
 static int phxfb_zerocopy_sysctl SYSCTL_HANDLER_ARGS
 {
     int v = __atomic_load_n(&gPhxZcMode, __ATOMIC_ACQUIRE);
@@ -2345,6 +2576,7 @@ bool PhxAMDFB::start(IOService *provider)
         setProperty("IOFBDependentID", 0x50485846ull << 32 | 1, 64);   // 'PHXF'
         setProperty("IOFBDependentIndex", 0ull, 32);
 
+        fPowerLock = IOLockAlloc();
         fMmio = fPCI->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress5);
         if (fMmio && fMmio->getLength() < (kBlLock + kBlSeqs[1] + 1) * 4) OSSafeReleaseNULL(fMmio);
         uint32_t bl = 0;
@@ -2434,4 +2666,5 @@ void PhxAMDFB::stop(IOService *provider)
     OSSafeReleaseNULL(fSurfMap);
     PMstop();
     IOFramebuffer::stop(provider);
+    if (fPowerLock) { IOLockFree(fPowerLock); fPowerLock = nullptr; }
 }
