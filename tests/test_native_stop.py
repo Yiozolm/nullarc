@@ -48,6 +48,7 @@ int sysctl__debug_phx_gfxoff_us, sysctl__debug_phx_gfxoff_exit_us, sysctl__debug
 int sysctl__debug_phx_irq_eop_lost;
 int sysctl__debug_phx_wait_spin_us, sysctl__debug_phx_fence_irq, sysctl__debug_phx_irq_state;
 int sysctl__debug_phx_pm_cycle, sysctl__debug_phx_pm_state;
+int sysctl__debug_phx_fw_snapshot, sysctl__debug_phx_gpu_boot_step, sysctl__debug_phx_gpu_boot_ms, sysctl__debug_phx_gpu_rebuilds;
 int sysctl__debug_phx_irq_count, sysctl__debug_phx_irq_wakeups, sysctl__debug_phx_irq_polls;
 int sysctl__debug_phx_irq_overflows, sysctl__debug_phx_irq_last_wptr;
 int sysctl__debug_phx_async_retire, sysctl__debug_phx_vm_huge;
@@ -81,6 +82,7 @@ struct PhxBringup : IOService {
     bool hangStop=false;
     unsigned retains=0, clears=0, pmStops=0;
     void retain() { retains++; }
+    void openGate() { assert(isStopped()); }   // calls held for a sleep must find the driver stopped
     void clearRing() { clears++; }
     // GC registers only after GFXOFF is held off for good, and the gates go back while the registers are still mapped
     unsigned awake=0, gatesOff=0;

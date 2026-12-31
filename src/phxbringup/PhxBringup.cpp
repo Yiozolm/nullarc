@@ -26,11 +26,12 @@
 #include <kern/clock.h>
 
 #include "PhxNativeABI.h"
+#include "PhxGpuBoot.h"
 #include "PhxGpuQueue.h"
 #include "PhxPendingFences.h"
 #include "PhxRange.h"
 
-#define PHX_KEXT_BUILD 43u
+#define PHX_KEXT_BUILD 44u
 
 // debug.phxbos_flush: how a client's BOs are made coherent around each submission and each completed wait.
 // 2 = clflush every line (the bring-up way), 1 = clflushopt (the same lines, pipelined), 0 = none (the GPU maps system
@@ -136,6 +137,7 @@ static volatile int gFenceIrq = 0;
 static int gIrqState = 0;
 static int gPmState = 1;
 static volatile SInt32 gPmCycles = 0;
+static int gFwSnapshot = 0, gGpuBootStep = 0, gGpuBootMs = 0, gGpuRebuilds = 0;
 static int gIrqLastWptr = 0;
 static SInt64 gIrqCount = 0;
 static SInt64 gIrqWakeups = 0;
@@ -195,6 +197,13 @@ SYSCTL_PROC(_debug, OID_AUTO, phx_fence_irq, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_
 SYSCTL_PROC(_debug, OID_AUTO, phx_pm_cycle, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_KERN,
             NULL, 0, phx_pm_cycle_sysctl, "I",
             "write 1 = run the driver's sleep and wake paths once with the GPU powered; reads the wakes completed");
+SYSCTL_INT(_debug, OID_AUTO, phx_fw_snapshot, CTLFLAG_RD | CTLFLAG_LOCKED, &gFwSnapshot, 0,
+           "1 = the kernel holds the GPU firmware and can rebuild the GPU after a power loss");
+SYSCTL_INT(_debug, OID_AUTO, phx_gpu_boot_step, CTLFLAG_RD | CTLFLAG_LOCKED, &gGpuBootStep, 0,
+           "how far the kernel's last GPU bring-up got (PhxBootStep: 17 = done, 0 = none yet)");
+SYSCTL_INT(_debug, OID_AUTO, phx_gpu_boot_ms, CTLFLAG_RD | CTLFLAG_LOCKED, &gGpuBootMs, 0, "and how long it took");
+SYSCTL_INT(_debug, OID_AUTO, phx_gpu_rebuilds, CTLFLAG_RD | CTLFLAG_LOCKED, &gGpuRebuilds, 0,
+           "wakes after which the GPU had lost its power and was brought up again");
 SYSCTL_INT(_debug, OID_AUTO, phx_pm_state, CTLFLAG_RD | CTLFLAG_LOCKED, &gPmState, 0,
            "1 = awake, 0 = asleep, -1 = the GPU lost its state over a sleep (reboot to use it again)");
 SYSCTL_INT(_debug, OID_AUTO, phx_irq_state, CTLFLAG_RD | CTLFLAG_LOCKED, &gIrqState, 0,
@@ -311,6 +320,12 @@ public:
     const phx_topology *capturedTopology() const { return topology; }
     IOReturn setPowerState(unsigned long ordinal, IOService *whichDevice) override;
     IOReturn cyclePower();
+    // Every client call runs between gateEnter() and gateLeave(). The gate is shut from the start of a sleep until the
+    // wake has the GPU back, so that no process sees a GPU without power.
+    bool gateEnter();
+    void gateLeave();
+    IOReturn fwSnap(uint32_t op, uint32_t a, uint32_t b, uint32_t c, const void *bytes, uint32_t len);
+    IOReturn coldBoot(uint64_t out[2]);
     IOReturn setGfxOffEnabled(bool enable);
     IOReturn setCgPgEnabled(bool enable);
     IOReturn setIpCg(uint32_t want);
@@ -341,12 +356,36 @@ private:
     bool stopped{false};
     const phx_topology *topology{nullptr};
     bool isSleeping{false};
-    // Power changes: the PM thread and debug.phx_pm_cycle, one at a time. Outermost lock (pmLock -> gpuLock -> ...).
+    // Power changes: the PM thread, debug.phx_pm_cycle and selectors 114/115, one at a time. Outermost lock (pmLock -> gpuLock -> ...).
     IOLock *pmLock{nullptr};
     bool fenceIrqOnWake{false};      // fence interrupts were on at sleep (gpuLock)
     uint32_t sleepDoorbellAper{0};   // kRegDoorbellAperEn at sleep
     uint64_t sleepRetired{0};        // gpuRetired() at sleep: the fences in VRAM mean nothing once the GPU is lost
     bool gpuAdopted{false}, gpuLost{false};
+    bool sleepDrained{false};        // no call inside and no work left at sleep: nothing that a rebuild would lose
+    int cgPgOnWake{0}, ipCgOnWake{0};
+    IOLock *gateLock{nullptr};       // a leaf; lives as long as the object, as waiting calls hold nothing else
+    bool gateShut{false};
+    uint32_t gateUsers{0};
+    bool shutGate(uint32_t timeoutMs);
+    void openGate();
+    bool drainQueues();
+    // The firmware for a bring-up without user space (selector 114): the images one after the other in fwSnapBuf.
+    // Changed under pmLock only.
+    IOBufferMemoryDescriptor *fwSnapBuf{nullptr};
+    PhxFwImage fwImages[kPhxFwImages]{};
+    uint32_t fwImageAt[kPhxFwImages]{};
+    uint32_t fwSnapCount{0}, fwSnapUsed{0}, fwSnapFlags{0};
+    bool fwSnapReady{false}, coldBootTried{false};
+    // What user space last asked the SMU for and it forgets without power: MmhubPgEn, AllowZstates and
+    // the soft maxima of GFXCLK, FCLK and SOCCLK. Changed under smuLock.
+    static constexpr uint32_t kSmuKept[5] = {0x30, 0x25, 0x1B, 0x1E, 0x1D};
+    uint32_t smuKeptArg[5]{};
+    bool smuKeptSet[5]{};
+    struct BootIo;
+    PhxBootStep bootGpu();
+    bool rebuildGpu();
+    bool hardwareUnmoved();
     void pmSleepLocked();
     void pmWakeLocked();
     bool gpuStateLost() const;
@@ -537,6 +576,8 @@ private:
     IOReturn doDbgSysMem(IOExternalMethodArguments *a);
     IOReturn doDbgAdoptQueue(IOExternalMethodArguments *a);
     IOReturn doDbgClaim(IOExternalMethodArguments *a);
+    IOReturn doDbgFwSnap(IOExternalMethodArguments *a);
+    IOReturn doDbgGpuBoot(IOExternalMethodArguments *a);
     void flushBos();
     Bo *findBo(uint32_t h);
     bool ibCovered(uint64_t vaCanon, uint64_t bytes);
@@ -579,7 +620,8 @@ bool PhxBringup::start(IOService *provider) {
     if (!IOService::start(provider))
         return false;
     lifecycleLock = IORWLockAlloc();
-    if (!lifecycleLock)
+    gateLock = IOLockAlloc();
+    if (!lifecycleLock || !gateLock)
         return false;
     pci = OSDynamicCast(IOPCIDevice, provider);
     if (!pci)
@@ -695,6 +737,10 @@ void PhxBringup::endAccess() {
 void PhxBringup::free() {
     if (lifecycleLock)
         IORWLockFree(lifecycleLock);
+    if (gateLock)
+        IOLockFree(gateLock);
+    if (fwSnapBuf)
+        fwSnapBuf->release();
     IOService::free();
 }
 
@@ -714,6 +760,7 @@ void PhxBringup::stop(IOService *provider) {
     __atomic_store_n(&stopped, true, __ATOMIC_RELEASE);
     if (gPhxBringup == this)
         gPhxBringup = nullptr;
+    openGate();   // whoever waits there finds the driver stopped
     __atomic_store_n(&gGfxOffEnable, 0, __ATOMIC_RELEASE);
     __atomic_store_n(&gFenceIrq, 0, __ATOMIC_RELEASE);
     if (waitLock) {
@@ -784,6 +831,10 @@ void PhxBringup::stop(IOService *provider) {
         sysctl_unregister_oid(&sysctl__debug_phx_fence_irq);
         sysctl_unregister_oid(&sysctl__debug_phx_pm_cycle);
         sysctl_unregister_oid(&sysctl__debug_phx_pm_state);
+        sysctl_unregister_oid(&sysctl__debug_phx_fw_snapshot);
+        sysctl_unregister_oid(&sysctl__debug_phx_gpu_boot_step);
+        sysctl_unregister_oid(&sysctl__debug_phx_gpu_boot_ms);
+        sysctl_unregister_oid(&sysctl__debug_phx_gpu_rebuilds);
         sysctl_unregister_oid(&sysctl__debug_phx_irq_state);
         sysctl_unregister_oid(&sysctl__debug_phx_irq_count);
         sysctl_unregister_oid(&sysctl__debug_phx_irq_wakeups);
@@ -875,12 +926,72 @@ IOReturn PhxBringup::setPowerState(unsigned long ordinal, IOService *) {
     return IOPMAckImplied;
 }
 
-// Quiets the driver for a sleep: no interrupts, hang ticks or GFXOFF until pmWakeLocked(). It does not drain the queues
-// or bring the GPU back after a power loss; until that exists, pmWakeLocked() fails closed when the state is gone.
+bool PhxBringup::gateEnter() {
+    if (!gateLock)
+        return false;
+    IOLockLock(gateLock);
+    while (gateShut && !isStopped())
+        IOLockSleep(gateLock, &gateShut, THREAD_UNINT);   // bounded: every sleep ends in pmWakeLocked()
+    gateUsers++;
+    IOLockUnlock(gateLock);
+    return true;
+}
+
+void PhxBringup::gateLeave() {
+    IOLockLock(gateLock);
+    if (--gateUsers == 0 && gateShut)
+        IOLockWakeup(gateLock, &gateUsers, false);
+    IOLockUnlock(gateLock);
+}
+
+// False if calls were still inside when the time was up; the gate is shut either way.
+bool PhxBringup::shutGate(uint32_t timeoutMs) {
+    uint64_t deadline = 0;
+    clock_interval_to_deadline(timeoutMs, kMillisecondScale, &deadline);
+    IOLockLock(gateLock);
+    gateShut = true;
+    int wr = THREAD_AWAKENED;
+    while (gateUsers && wr == THREAD_AWAKENED)
+        wr = IOLockSleepDeadline(gateLock, &gateUsers, deadline, THREAD_UNINT);
+    const bool empty = gateUsers == 0;
+    IOLockUnlock(gateLock);
+    return empty;
+}
+
+void PhxBringup::openGate() {
+    IOLockLock(gateLock);
+    gateShut = false;
+    IOLockWakeup(gateLock, &gateShut, false);
+    IOLockUnlock(gateLock);
+}
+
+// Waits for the submitted work, with the gate shut: 2 s, then 1 s more with every running wave killed.
+bool PhxBringup::drainQueues() {
+    if (gpuLost)
+        return false;
+    for (int ms = 0; ms < 3000; ms++) {
+        IOLockLock(gpuLock);
+        const bool done = gpuRetiredLocked() >= gSeq;
+        if (!done && ms == 2000)
+            killWaves(0, true);
+        IOLockUnlock(gpuLock);
+        if (done)
+            return true;
+        IOSleep(1);
+    }
+    return false;
+}
+
+// Quiets the driver for a sleep: no client calls, queues empty, no interrupts, hang ticks or GFXOFF until pmWakeLocked().
+// The GPU keeps its power in debug.phx_pm_cycle and in a sleep that is given up, and loses it in S4.
 void PhxBringup::pmSleepLocked() {
     if (isSleeping)
         return;
     IOLog("PhxBringup: going to sleep\n");
+    bool empty = shutGate(3000);
+    const bool drained = drainQueues();
+    if (!empty)   // calls that were waiting for a GPU that hung
+        empty = shutGate(1000);
     // Held until the wake: ihDisableLocked() writes GC registers, and nothing may allow GFXOFF in between.
     gfxOffDisallow();
     IOLockLock(gpuLock);
@@ -890,6 +1001,20 @@ void PhxBringup::pmSleepLocked() {
         ihDisableLocked();   // before isSleeping, which makes it leave the CP interrupt enables set
     }
     sleepRetired = gpuRetiredLocked();
+    sleepDrained = empty && drained && sleepRetired >= gSeq;
+    if (sleepDrained) {
+        // Each context takes a hardware VMID again with its first submission, and frees need no TLB flush until then.
+        for (VmCtx &c : vm)
+            c.hw = 0;
+        for (HwVmid &h : hwv) {
+            h.ctx = 0;
+            h.lastSeq = 0;
+        }
+    } else if (!gpuLost) {
+        IOLog("PhxBringup: sleeping with GPU work unfinished: a power loss now is final\n");
+    }
+    cgPgOnWake = gCgPgState;
+    ipCgOnWake = gIpCg;
     const uint32_t aper = mmio ? rreg(kRegDoorbellAperEn) : 0u;
     sleepDoorbellAper = aper == 0xFFFFFFFFu ? 0u : aper;
     isSleeping = true;
@@ -920,7 +1045,9 @@ bool PhxBringup::gpuStateLost() const {
 void PhxBringup::pmWakeLocked() {
     if (!isSleeping)
         return;
-    const bool lost = gpuStateLost();
+    const bool cut = gpuStateLost();
+    const bool rebuilt = cut && !gpuLost && rebuildGpu();
+    const bool lost = cut && !rebuilt;
     IOLockLock(gpuLock);
     if (lost) {
         // The queues, firmware and GART are gone with the power: refuse all GPU work and leave GC registers alone, as
@@ -936,6 +1063,18 @@ void PhxBringup::pmWakeLocked() {
     if (!lost && hasPendingHangWorkLocked())
         armHangLocked();
     IOLockUnlock(gpuLock);
+    if (rebuilt) {   // as they were: power savings only, so a failure is no reason to give the GPU up
+        gGpuRebuilds++;
+        if (cgPgOnWake && setCgPgEnabled(true) != kIOReturnSuccess)
+            IOLog("PhxBringup: clock gating did not come back after the wake\n");
+        if (ipCgOnWake && setIpCg(static_cast<uint32_t>(ipCgOnWake)) != kIOReturnSuccess)
+            IOLog("PhxBringup: IP clock gating did not come back after the wake\n");
+        for (uint32_t i = 0; i < 5; i++) {
+            uint32_t resp = 0, after = 0;
+            if (smuKeptSet[i] && (smuMessage(kSmuKept[i], smuKeptArg[i], &resp, &after) != kIOReturnSuccess || resp != 1u))
+                IOLog("PhxBringup: SMU message 0x%x was not accepted after the wake (0x%x)\n", kSmuKept[i], resp);
+        }
+    }
     if (irq) {
         const IOReturn r = setFenceIrqEnabled(true);
         if (r != kIOReturnSuccess)
@@ -944,11 +1083,224 @@ void PhxBringup::pmWakeLocked() {
     gfxOffAllow();
     gPmState = lost ? -1 : 1;
     OSIncrementAtomic(&gPmCycles);
-    IOLog("PhxBringup: awake%s\n", lost ? ", but the GPU lost its state: no GPU work until a reboot" : "");
+    IOLog("PhxBringup: awake%s\n", lost ? ", but the GPU lost its state: no GPU work until a reboot" :
+          rebuilt ? ", the GPU had lost its power and was brought up again" : "");
+    openGate();
+}
+
+// ---- bring-up without user space (PhxGpuBoot.h) -----------------------------------------------------------------
+struct PhxBringup::BootIo {
+    PhxBringup &d;
+    bool dirty{false};   // VRAM written since the last flush
+    // The scripts have a system call between any two accesses. Here a register or doorbell write could overtake the VRAM
+    // writes before it in the host data path, and the engine it starts would read old memory.
+    void settle() {
+        if (dirty)
+            d.hdpFlush();
+        dirty = false;
+    }
+    uint32_t rd(uint32_t reg) { return d.rreg(reg); }
+    void wr(uint32_t reg, uint32_t v) {   // read back, as writeReg() does for the scripts
+        settle();
+        d.wreg(reg, v);
+        __asm__ __volatile__("mfence" ::: "memory");
+        (void)d.rreg(reg);
+    }
+    uint32_t vr(uint64_t off) {
+        uint32_t v = 0;
+        return d.vramRead(static_cast<uint32_t>(off), 1, &v) == kIOReturnSuccess ? v : 0;
+    }
+    void vw(uint64_t off, uint32_t v) {
+        d.vramWrite(static_cast<uint32_t>(off), v);
+        dirty = true;
+    }
+    void bell(uint64_t byteOff, uint64_t v) {
+        settle();
+        d.doorbellWrite(byteOff, v);
+    }
+    void usleep(uint32_t us) {
+        if (us >= 1000)
+            IOSleep((us + 999) / 1000);
+        else
+            IODelay(us);
+    }
+    void pspDestroy() {
+        uint64_t out[4] = {0, 0, 0, 0};
+        d.pspRing(2, 0, out);
+    }
+    bool pspCreate(uint64_t vramOff) {
+        uint64_t out[4] = {0, 0, 0, 0};
+        return d.pspRing(1, vramOff, out) == kIOReturnSuccess;
+    }
+    bool stage(uint32_t image, uint32_t at) {
+        const uint8_t *bytes = static_cast<const uint8_t *>(d.fwSnapBuf->getBytesNoCopy()) + d.fwImageAt[image];
+        return d.fwStage(at, bytes, d.fwImages[image].size) == kIOReturnSuccess;
+    }
+    bool psp(uint32_t cmd, const uint32_t (&words)[6]) {
+        uint64_t out[4] = {0, 0, 0, 0};
+        const IOReturn r = d.pspRaw(cmd, words, out);
+        if (r == kIOReturnSuccess && static_cast<uint32_t>(out[0]) == 0)
+            return true;
+        IOLog("PhxBringup: PSP command 0x%x failed: 0x%x, status 0x%08x\n", cmd, static_cast<unsigned>(r), static_cast<uint32_t>(out[0]));
+        return false;
+    }
+    bool smu(uint32_t msg, uint32_t arg) {
+        uint32_t resp = 0, after = 0;
+        const IOReturn r = d.smuMessage(msg, arg, &resp, &after);
+        if (r == kIOReturnSuccess && resp == 1u)
+            return true;
+        IOLog("PhxBringup: SMU message 0x%x failed: 0x%x, response 0x%x\n", msg, static_cast<unsigned>(r), resp);
+        return false;
+    }
+    bool adopt(const uint64_t (&queue)[6]) { return d.adoptQueue(queue) == kIOReturnSuccess; }
+};
+
+// pmLock and a gfxOffDisallow() are held, and no client call can reach the GPU.
+PhxBootStep PhxBringup::bootGpu() {
+    BootIo io{*this};
+    const uint64_t t0 = mach_absolute_time();
+    PhxGpuBoot<BootIo> boot(io, PhxBootLayout{fbMcBase, fbPhys, fbSize, fbAperLen, bootFbBytes});
+    const bool sdma = !(fwSnapFlags & PHX_BOOT_NO_SDMA);
+    const PhxBootStep step = boot.run(fwImages, fwSnapCount, sdma);
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+    gGpuBootStep = static_cast<int>(step);
+    gGpuBootMs = static_cast<int>(ns / 1000000ull);
+    IOLog("PhxBringup: GPU bring-up %s at step %d after %d ms%s\n", step == PhxBootStep::Done ? "done" : "FAILED", gGpuBootStep,
+          gGpuBootMs, step == PhxBootStep::Done && sdma && !boot.sdmaRunning() ? " (SDMA does not work, halted)" : "");
+    return step;
+}
+
+// The addresses that page tables, mappings and the firmware's TMR were built on. The firmware sets them up again at every
+// power-on, and nothing promises that it picks the same ones; with others the GPU would write into someone's memory.
+bool PhxBringup::hardwareUnmoved() {
+    auto bar = [this](uint8_t reg, bool wide) {
+        const uint64_t low = pci->configRead32(reg) & ~0xFull;
+        return wide ? low | static_cast<uint64_t>(pci->configRead32(static_cast<uint8_t>(reg + 4))) << 32 : low;
+    };
+    if (!mmio || !fbAper || !doorbellMap)
+        return false;
+    const uint64_t bar0 = bar(kIOPCIConfigBaseAddress0, true), bar2 = bar(kIOPCIConfigBaseAddress2, true),
+                   bar5 = bar(kIOPCIConfigBaseAddress5, false);
+    if (bar0 != fbAperPhys || bar2 != doorbellMap->getPhysicalAddress() || bar5 != mmio->getPhysicalAddress()) {
+        IOLog("PhxBringup: the GPU's BARs moved: 0x%llx 0x%llx 0x%llx\n", static_cast<unsigned long long>(bar0),
+              static_cast<unsigned long long>(bar2), static_cast<unsigned long long>(bar5));
+        return false;
+    }
+    pci->setBusMasterEnable(true);
+    pci->setMemoryEnable(true);
+    const uint64_t base = static_cast<uint64_t>(rreg(PHX_MMMC_VM_FB_LOCATION_BASE) & 0x00FFFFFF) << 24;
+    const uint64_t top = static_cast<uint64_t>(rreg(PHX_MMMC_VM_FB_LOCATION_TOP) & 0x00FFFFFF) << 24;
+    const uint64_t phys = static_cast<uint64_t>(rreg(PHX_MMMC_VM_FB_OFFSET)) << 24;
+    if (base != fbMcBase || top + (1ull << 24) != fbMcBase + fbSize || phys != fbPhys) {
+        IOLog("PhxBringup: the carve-out moved: MC 0x%llx..0x%llx, system 0x%llx\n", static_cast<unsigned long long>(base),
+              static_cast<unsigned long long>(top), static_cast<unsigned long long>(phys));
+        return false;
+    }
+    const uint32_t remap = rreg(PHX_NBIO_REMAP_HDP_MEM_FLUSH_CNTL);
+    return !hdpFlushDword || remap == hdpFlushDword << 2;
+}
+
+// After a power loss: clears what the driver remembers of the old hardware state, then brings the GPU up from memory.
+// Page tables, buffers and gSeq are in system memory and still valid; adoptQueue() starts both queues at gSeq.
+bool PhxBringup::rebuildGpu() {
+    if (!sleepDrained || !fwSnapReady) {
+        IOLog("PhxBringup: no rebuild: %s\n", fwSnapReady ? "GPU work was unfinished at sleep" : "no firmware in memory");
+        return false;
+    }
+    if (!hardwareUnmoved())
+        return false;
+    IOLockLock(gpuLock);
+    for (GpuQueue &q : gq)
+        q.ready = false;
+    cgPgSaved = ipCgSaved = irqCpSaved = false;
+    gCgPgState = gIpCg = 0;
+    IOLockUnlock(gpuLock);
+    IOLockLock(smuLock);
+    clearRing();
+    smuUsed = false;   // nothing has been sent since the power came back: do not wait for an answer
+    IOLockUnlock(smuLock);
+    return bootGpu() == PhxBootStep::Done;
+}
+
+// Selector 114. TryLock: a sleep waits for the calls inside the gate while it holds pmLock.
+IOReturn PhxBringup::fwSnap(uint32_t op, uint32_t a, uint32_t b, uint32_t c, const void *bytes, uint32_t len) {
+    if (!pmLock || !IOLockTryLock(pmLock))
+        return kIOReturnBusy;
+    IOReturn r = kIOReturnBadArgument;
+    const uint32_t total = fwSnapBuf ? static_cast<uint32_t>(fwSnapBuf->getLength()) : 0;
+    const uint32_t end = fwSnapCount ? fwImageAt[fwSnapCount - 1] + fwImages[fwSnapCount - 1].size : 0;
+    if (op == 1) {
+        if (a && a <= PHX_FWSNAP_MAX) {
+            fwSnapReady = false;
+            gFwSnapshot = 0;
+            fwSnapCount = fwSnapUsed = 0;
+            if (fwSnapBuf)
+                fwSnapBuf->release();
+            fwSnapBuf = IOBufferMemoryDescriptor::withCapacity(a, kIODirectionOut);
+            r = fwSnapBuf ? kIOReturnSuccess : kIOReturnNoMemory;
+        }
+    } else if (!fwSnapBuf || fwSnapReady) {
+        r = kIOReturnNotReady;
+    } else if (op == 2) {
+        const bool toc = fwSnapCount == 0;
+        if (fwSnapUsed == end && fwSnapCount < kPhxFwImages && toc == (a == kPhxFwToc) && (!toc || b == 0) && c && !((b | c) & 3) &&
+            phxRangeFits(b, c, PHX_VRAM_FWBUF_SIZE) && phxRangeFits(fwSnapUsed, c, total)) {
+            fwImages[fwSnapCount] = {a, b, c};
+            fwImageAt[fwSnapCount++] = fwSnapUsed;
+            r = kIOReturnSuccess;
+        }
+    } else if (op == 3) {
+        if (bytes && len && phxRangeFits(fwSnapUsed, len, end)) {
+            memcpy(static_cast<uint8_t *>(fwSnapBuf->getBytesNoCopy()) + fwSnapUsed, bytes, len);
+            fwSnapUsed += len;
+            r = kIOReturnSuccess;
+        }
+    } else if (op == 4) {
+        if (fwSnapCount == kPhxFwImages && fwSnapUsed == end && end == total && !(a & ~PHX_BOOT_NO_SDMA)) {
+            fwSnapFlags = a;
+            fwSnapReady = true;
+            gFwSnapshot = 1;
+            IOLog("PhxBringup: %u bytes of GPU firmware kept for a bring-up without user space\n", total);
+            r = kIOReturnSuccess;
+        }
+    }
+    IOLockUnlock(pmLock);
+    return r;
+}
+
+// Selector 115: the rebuild's code on a GPU that has had power only since this boot, in place of the boot scripts. Success
+// means that it ran; out[0] says how far.
+IOReturn PhxBringup::coldBoot(uint64_t out[2]) {
+    out[0] = out[1] = 0;
+    if (!pmLock || !gpuLock || !IOLockTryLock(pmLock))
+        return kIOReturnBusy;
+    IOReturn r = kIOReturnSuccess;
+    if (!fwSnapReady || !mmio || !fbAper || !doorbellMap) {
+        r = kIOReturnNotReady;
+    } else if (coldBootTried || gpuAdopted || isSleeping || ringMc) {
+        r = kIOReturnExclusiveAccess;   // once, and only on a GPU nobody has touched
+    } else {
+        coldBootTried = true;
+        gfxOffDisallow();
+        const PhxBootStep step = bootGpu();
+        if (step != PhxBootStep::Done && gpuAdopted) {   // one queue without the other: use neither
+            IOLockLock(gpuLock);
+            sleepRetired = gSeq;
+            gpuLost = true;
+            __atomic_store_n(&vmFaulted, true, __ATOMIC_RELEASE);
+            IOLockUnlock(gpuLock);
+        }
+        gfxOffAllow();
+        out[0] = static_cast<uint64_t>(step);
+        out[1] = static_cast<uint64_t>(gGpuBootMs);
+    }
+    IOLockUnlock(pmLock);
+    return r;
 }
 
 // debug.phx_pm_cycle: display sleep never reaches setPowerState(), so this is how the two paths are tried without a
-// system sleep. The GPU keeps its power and clients keep submitting, on polled waits, between the two halves.
+// system sleep. The GPU keeps its power; client calls wait at the gate between the two halves.
 IOReturn PhxBringup::cyclePower() {
     if (!pmLock || !gpuLock || !gfxOffLock || !gpuReady())
         return kIOReturnNotReady;
@@ -1130,6 +1482,11 @@ IOReturn PhxBringup::setCgPgEnabled(bool enable) {
         return kIOReturnNotReady;
     gfxOffDisallow();
     IOLockLock(gpuLock);
+    if (isSleeping) {   // the registers may have no power; the wake turns the gating on again
+        IOLockUnlock(gpuLock);
+        gfxOffAllow();
+        return kIOReturnNotReady;
+    }
     rlcEnterSafeMode();
     if (enable) {
         if (!cgPgSaved) {
@@ -2266,7 +2623,7 @@ uint64_t PhxBringup::gpuRetired() const {
 }
 
 uint64_t PhxBringup::gpuRetiredLocked() const {
-    if (gpuLost)
+    if (gpuLost || isSleeping)
         return sleepRetired;
     uint64_t r = gSeq;
     for (const GpuQueue &q : gq) {
@@ -2770,6 +3127,11 @@ IOReturn PhxBringup::smuMessage(uint32_t msg, uint32_t arg, uint32_t *resp, uint
     uint32_t r = smuPoll();
     *resp = r;
     *argAfter = rreg(PHX_SMU_ARG_REG);
+    for (uint32_t i = 0; r == 1u && i < 5; i++)
+        if (kSmuKept[i] == msg) {
+            smuKeptArg[i] = arg;
+            smuKeptSet[i] = true;
+        }
     IOLockUnlock(smuLock);
     return r ? kIOReturnSuccess : kIOReturnTimeout;
 }
@@ -2821,6 +3183,10 @@ IOReturn PhxBringup::newUserClient(task_t owningTask, void *securityID, UInt32 t
         sysctl_register_oid(&sysctl__debug_phx_fence_irq);
         sysctl_register_oid(&sysctl__debug_phx_pm_cycle);
         sysctl_register_oid(&sysctl__debug_phx_pm_state);
+        sysctl_register_oid(&sysctl__debug_phx_fw_snapshot);
+        sysctl_register_oid(&sysctl__debug_phx_gpu_boot_step);
+        sysctl_register_oid(&sysctl__debug_phx_gpu_boot_ms);
+        sysctl_register_oid(&sysctl__debug_phx_gpu_rebuilds);
         sysctl_register_oid(&sysctl__debug_phx_irq_state);
         sysctl_register_oid(&sysctl__debug_phx_irq_count);
         sysctl_register_oid(&sysctl__debug_phx_irq_wakeups);
@@ -3092,10 +3458,14 @@ static bool shape(const IOExternalMethodArguments *a, uint32_t sin, uint32_t sou
 
 IOReturn IOAccelPhxNativeClient::externalMethod(uint32_t selector, IOExternalMethodArguments *a,
                                                 IOExternalMethodDispatch *, OSObject *, void *) {
-    if (!owner || !owner->beginAccess())
+    if (!owner || !owner->gateEnter())
         return kIOReturnNotReady;
-    const IOReturn result = dispatchMethod(selector, a);
-    owner->endAccess();
+    IOReturn result = kIOReturnNotReady;
+    if (owner->beginAccess()) {
+        result = dispatchMethod(selector, a);
+        owner->endAccess();
+    }
+    owner->gateLeave();
     return result;
 }
 
@@ -3138,6 +3508,8 @@ IOReturn IOAccelPhxNativeClient::dispatchMethod(uint32_t selector, IOExternalMet
         case PHXN_SEL_DBG_SYSMEM: r = doDbgSysMem(a); break;
         case PHXN_SEL_DBG_ADOPTQ: r = doDbgAdoptQueue(a); break;
         case PHXN_SEL_DBG_CLAIM: r = doDbgClaim(a); break;
+        case PHXN_SEL_DBG_FWSNAP: r = doDbgFwSnap(a); break;
+        case PHXN_SEL_DBG_GPUBOOT: r = doDbgGpuBoot(a); break;
         default:                 r = kIOReturnBadArgument; break;
         }
     }
@@ -3997,6 +4369,33 @@ IOReturn IOAccelPhxNativeClient::doDbgClaim(IOExternalMethodArguments *a) {
     if (!shape(a, 1, 0, 0, 0) || a->scalarInput[0] != 1)
         return kIOReturnBadArgument;
     return owner->claimAccel();
+}
+
+IOReturn IOAccelPhxNativeClient::doDbgFwSnap(IOExternalMethodArguments *a) {
+    if (!owner->debugEnabled())
+        return kIOReturnUnsupported;
+    if (!privileged)
+        return kIOReturnNotPrivileged;
+    const bool data = a->scalarInputCount == 4 && a->scalarInput[0] == 3;
+    if (a->scalarInputCount != 4 || a->scalarOutputCount || a->structureOutputSize || a->structureInputDescriptor ||
+        (data ? !a->structureInput || !a->structureInputSize || a->structureInputSize > 4096 : a->structureInputSize != 0))
+        return kIOReturnBadArgument;
+    for (int i = 0; i < 4; i++)
+        if (a->scalarInput[i] > 0xFFFFFFFFull)
+            return kIOReturnBadArgument;
+    return owner->fwSnap(static_cast<uint32_t>(a->scalarInput[0]), static_cast<uint32_t>(a->scalarInput[1]),
+                         static_cast<uint32_t>(a->scalarInput[2]), static_cast<uint32_t>(a->scalarInput[3]), a->structureInput,
+                         a->structureInputSize);
+}
+
+IOReturn IOAccelPhxNativeClient::doDbgGpuBoot(IOExternalMethodArguments *a) {
+    if (!owner->debugEnabled())
+        return kIOReturnUnsupported;
+    if (!privileged)
+        return kIOReturnNotPrivileged;
+    if (!shape(a, 1, 2, 0, 0) || a->scalarInput[0] != 1)
+        return kIOReturnBadArgument;
+    return owner->coldBoot(a->scalarOutput);
 }
 
 // Write back and invalidate the CPU caches over every BO: CPU-written data must be in memory before the GPU reads

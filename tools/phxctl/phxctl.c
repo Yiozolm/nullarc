@@ -29,6 +29,8 @@
 #define SEL_DBG_PSP_RAW 107
 #define SEL_DBG_WRITE_REG 108
 #define SEL_DBG_VRAM_WRITE 109
+#define SEL_DBG_FWSNAP 114
+#define SEL_DBG_GPUBOOT 115
 
 static io_connect_t conn;
 
@@ -119,6 +121,48 @@ static const struct named_reg gc_regs[] = {
    {"SDMA0_STATUS_REG", 0x1260 + 0x0025},
    {"SDMA0_F32_CNTL", 0xA000 + 0x589a},
 };
+
+/* fwsnap <no-sdma: 0|1> then for each image, the TOC (type 0xffff) first: <file> <file offset> <bytes> <fw type> <fw_buf offset> */
+static int do_fwsnap(int argc, char **argv)
+{
+   const int images = (argc - 3) / 5;
+   uint64_t total = 0;
+   for (int i = 0; i < images; i++)
+      total += strtoul(argv[3 + i * 5 + 2], NULL, 0);
+   uint64_t in[4] = {1, total, 0, 0};
+   kern_return_t kr = IOConnectCallScalarMethod(conn, SEL_DBG_FWSNAP, in, 4, NULL, NULL);
+   for (int i = 0; i < images && !kr; i++) {
+      char **a = argv + 3 + i * 5;
+      const uint32_t size = (uint32_t)strtoul(a[2], NULL, 0);
+      FILE *f = fopen(a[0], "rb");
+      if (!f || fseek(f, (long)strtoul(a[1], NULL, 0), SEEK_SET) != 0) {
+         perror(a[0]);
+         if (f)
+            fclose(f);
+         return 1;
+      }
+      uint64_t next[4] = {2, strtoul(a[3], NULL, 0), strtoul(a[4], NULL, 0), size};
+      kr = IOConnectCallScalarMethod(conn, SEL_DBG_FWSNAP, next, 4, NULL, NULL);
+      uint8_t buf[4096];
+      for (uint32_t done = 0; done < size && !kr;) {
+         const size_t chunk = size - done > sizeof(buf) ? sizeof(buf) : size - done;
+         if (fread(buf, 1, chunk, f) != chunk) {
+            fprintf(stderr, "short firmware read: %s\n", a[0]);
+            fclose(f);
+            return 1;
+         }
+         uint64_t data[4] = {3, 0, 0, 0};
+         kr = IOConnectCallMethod(conn, SEL_DBG_FWSNAP, data, 4, buf, chunk, NULL, NULL, NULL, NULL);
+         done += (uint32_t)chunk;
+      }
+      fclose(f);
+   }
+   uint64_t end[4] = {4, strtoul(argv[2], NULL, 0), 0, 0};
+   if (!kr)
+      kr = IOConnectCallScalarMethod(conn, SEL_DBG_FWSNAP, end, 4, NULL, NULL);
+   printf("fwsnap %d images, %llu bytes -> kr 0x%08x\n", images, (unsigned long long)total, kr);
+   return kr != 0;
+}
 
 int main(int argc, char **argv)
 {
@@ -314,6 +358,15 @@ int main(int argc, char **argv)
       printf("raw cmd 0x%llx -> kr 0x%08x  status 0x%08x  %llu us  resp 0x%08x 0x%08x\n",
              (unsigned long long)in[0], kr, (uint32_t)out[0], (unsigned long long)out[1], (uint32_t)out[2],
              (uint32_t)out[3]);
+   } else if (!strcmp(argv[1], "fwsnap") && argc >= 8 && (argc - 3) % 5 == 0) {
+      failed |= do_fwsnap(argc, argv);
+   } else if (!strcmp(argv[1], "gpuboot")) {
+      uint64_t in[1] = {1}, out[2] = {0, 0};
+      uint32_t n = 2;
+      kern_return_t kr = IOConnectCallScalarMethod(conn, SEL_DBG_GPUBOOT, in, 1, out, &n);
+      failed |= kr != 0 || out[0] != 17;
+      printf("gpuboot -> kr 0x%08x  step %llu (17 = done)  %llu ms\n", kr, (unsigned long long)out[0],
+             (unsigned long long)out[1]);
    } else if (!strcmp(argv[1], "smuinfo")) {
       failed |= do_smu(0x01, 0x1234, "TestMessage");
       failed |= do_smu(0x02, 0, "GetPmfwVersion");

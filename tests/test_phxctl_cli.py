@@ -63,12 +63,12 @@ static inline CFTypeRef IORegistryEntryCreateCFProperty(io_service_t svc, CFStri
 static unsigned fake_seq, fake_gfx_wptr, fake_sdma;
 static inline int event(unsigned sel, const uint64_t *in, unsigned ni, size_t bytes) {
     const char *path = getenv("IO_EVENTS");
-    if (path) {
-        FILE *f = fopen(path, "a");
-        if (!f) { perror("events"); exit(99); }
+    static FILE *f;   // kept open: the GART alone is 65536 events
+    if (path && !f && !(f = fopen(path, "a"))) { perror("events"); exit(99); }
+    if (f) {
         fprintf(f, "%u %zu", sel, bytes);
         for (unsigned i = 0; i < ni; i++) fprintf(f, " %llu", (unsigned long long)in[i]);
-        fputc('\n', f); fclose(f);
+        fputc('\n', f);
     }
     static unsigned matches;
     const char *fail = getenv("FAIL_SEL");
@@ -87,6 +87,7 @@ static inline kern_return_t IOConnectCallScalarMethod(io_connect_t c, unsigned s
     if (out && no) {
         memset(out, 0, *no * sizeof(*out));
         if (*no && sel == 100) out[0] = 1;
+        if (*no && sel == 115) out[0] = getenv("BOOT_STEP") ? strtoull(getenv("BOOT_STEP"), NULL, 0) : 17;
         const char *status = getenv("FW_STATUS");
         if (*no && status && (sel == 100 || sel == 103 || sel == 105 || sel == 106 || sel == 107))
             out[0] = strtoull(status, NULL, 0);
@@ -184,6 +185,7 @@ class TransportCLI(unittest.TestCase):
                 (['tmr'], 106), (['autoload'], 106),
                 (['loadfw', self.firmware, '0', '5000', '1', '0'], 105),
                 (['stage', self.firmware, '0', '5000', '0'], 104),
+                (['fwsnap', '0', self.firmware, '0', '5000', '0xffff', '0'], 114), (['gpuboot'], 115),
                 (['wreg', '1', '2'], 108), (['vramw', '0', '1'], 109),
                 (['pte', '0', '2', '4096', '0x71'], 109), (['raw', '1'], 107)]
 
@@ -251,6 +253,24 @@ class TransportCLI(unittest.TestCase):
         self.assertEqual([call for call in calls if call[0] == 104],
                          [[104, 4096, 64], [104, 904, 4160]])
         self.assertEqual([call for call in calls if call[0] == 105], [[105, 0, 7, 64, 5000]])
+
+    def test_fwsnap_sends_the_images_in_order(self):
+        images = [self.firmware, 123, 5000, '0xffff', 0, self.firmware, 0, 4096, 2, 64]
+        result, calls = self.run_cli('phxctl', ['fwsnap', 1] + images)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(calls[1:], [[114, 0, 1, 9096, 0, 0],
+                                     [114, 0, 2, 0xffff, 0, 5000], [114, 4096, 3, 0, 0, 0], [114, 904, 3, 0, 0, 0],
+                                     [114, 0, 2, 2, 64, 4096], [114, 4096, 3, 0, 0, 0], [114, 0, 4, 1, 0, 0]])
+        # a refusal or a short file never completes the copy
+        for args, env in ((images, {'FAIL_SEL': '114', 'FAIL_NTH': '3'}), (images[:-3] + [9000, 2, 64], {})):
+            result, calls = self.run_cli('phxctl', ['fwsnap', 0] + args, **env)
+            self.assertEqual(result.returncode, 1)
+            self.assertNotIn(4, [call[2] for call in calls if call[0] == 114])
+
+    def test_gpuboot_fails_unless_every_step_was_done(self):
+        for step in ('0', '8', '16'):
+            result, _ = self.run_cli('phxctl', ['gpuboot'], BOOT_STEP=step)
+            self.assertEqual(result.returncode, 1, result.stdout)
 
     def test_mesboot_shared_helpers_claim_and_adopt(self):
         cases = [(['mes'], {}, 108), (['dump'], {}, 2), (['db', 0, 1], {}, 110),

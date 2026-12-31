@@ -64,9 +64,18 @@ enum {
     PHXN_SEL_DBG_VRAM_WRITE = 109, /* in: [0] VRAM byte offset (dword-aligned) [1] dword value; writes via BAR0. */
     PHXN_SEL_DBG_ADOPTQ = 112,     /* in: [0] ring VRAM off [1] ring dwords [2] wb VRAM off (wptr shadow at +16) [3] doorbell byte off [4] wptr [5] fence VRAM off | queue (0 compute, 1 gfx) */
     PHXN_SEL_DBG_CLAIM = 113,      /* in: [0] 1 = mark the GPU driven (nmxgpu-claimed) and re-run matching so PhxAccel starts. */
+    PHXN_SEL_DBG_FWSNAP = 114,     /* the GPU firmware, kept in kernel memory so that the kernel can bring the GPU up by itself (PhxGpuBoot.h).
+                                      in: [0] op [1] a [2] b [3] c.  op 1: start over, a = bytes of all images; op 2: next image, a = fw_type
+                                      (0xFFFF = the TOC, which comes first) b = fw_buf offset c = size; op 3: struct in = the next bytes
+                                      (<=4096) of that image; op 4: complete, a = flags (PHX_BOOT_NO_SDMA) */
+    PHXN_SEL_DBG_GPUBOOT = 115,    /* in: [0] 1 = bring the GPU up from that copy, once per boot and instead of full.sh.
+                                      out: [0] the step reached (PhxBootStep, 17 = done) [1] ms */
     PHXN_SEL_DBG_SYSMEM = 111,     /* in: [0] op (1 alloc [1] bytes, 2 read [1] off, 3 write [1] off [2] val, 4 free)  out: [0] phys  [1] len/value */
     PHXN_SEL_DBG_DOORBELL = 110,   /* in: [0] doorbell BAR2 byte offset (8-aligned) [1] value lo [2] value hi; writes a 64-bit doorbell. */
 };
+
+#define PHX_BOOT_NO_SDMA 1u             /* leave SDMA halted (phxboot-no-sdma) */
+#define PHX_FWSNAP_MAX   0x400000u      /* bytes of firmware kept; the 18 images of Phoenix are 1.55 MiB */
 
 /* GPU memory layout registers (MMHUB 3.0.1 segment 1 = 0x1A000): Linux mmhub_v3_0_1_get_fb_location / get_mc_fb_offset */
 #define PHX_MMMC_VM_FB_LOCATION_BASE 0x1A8ECu
