@@ -41,15 +41,16 @@ Measured on the reference machine — Firebat U6C, AMD Ryzen 7 7840HS / H 255, R
 | **Audio** | Working | `AppleHDA` injected through `PhxHDA` (`alcid=18`) for built-in speakers and microphone. |
 | **Night Shift** | Working | Color temperature adjustments apply smoothly via `kFramebufferSupportsGammaCorrection` and IORegistry gamma descriptors without CPU thrashing. |
 | **Kernel Stability** | Working | Boot-time CPU spin in `doWaitSeq` replaced with adaptive backoff; no watchdog freezes or startup stalls. |
-| **Sleep / Wake** | In Progress | Display sleep & wake fully functional; S4 Hibernation power management registered in IOKit (`PMinit` / `setPowerState`). |
+| **Sleep / Wake** | Working | Display sleep & wake functional; ACPI S4 Hibernation with kernel GPU cold rebuild (`PhxBringup` b44, `703 ms`) and 120 Hz DSC panel restore (`PhxAMDFB`, `93 ms`) verified on Redmi Book Pro 15 2023 (`~2.4 s` wake). |
 | **Hardware Support** | Unified | Dynamic topology engine supports Radeon 780M (12 CUs), 760M (8 CUs), and 740M (4 CUs) via selector 30. |
 | **Not yet** | WIP | External display PHYs (HDMI / Type-C DP via DCN 3.1.4 in progress), hardware VCN 4.0.2 video decode. |
 
 Known bugs, architecture notes, and progress are tracked in [KNOWN_ISSUES.md](KNOWN_ISSUES.md) and [BUGS.md](BUGS.md).
 
-On this branch the bring-up (`bringup5.sh`, `mesboot`) reads each machine's VRAM layout and boot console size from the
-GPU instead of assuming the Firebat's, for Phoenix1 machines such as the Redmi Book Pro 15 2023 (`1002:15bf`, 512 MiB
-UMA, 3200×2000). That port has not booted yet.
+On this branch the bring-up (`bringup5.sh`, `mesboot`, and `PhxGpuBoot.h`) reads each machine's VRAM layout, PSP TMR
+size, and boot console geometry from the GPU instead of assuming the Firebat's, verified live on the Redmi Book Pro 15
+2023 (`1002:15bf`, 512 MiB UMA, 3200×2000 120 Hz DSC 1.1 + ODM 2:1, flat GART zero-copy, 48–120 Hz DRR, SDMA0 800 MHz
+idle, and ACPI S4 hibernation cold restore on macOS Tahoe 26.7.3).
 
 ## How it works
 
